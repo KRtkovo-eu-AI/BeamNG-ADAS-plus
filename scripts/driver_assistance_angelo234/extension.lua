@@ -40,6 +40,12 @@ local drift_proximity = require('scripts/driver_assistance_angelo234/driftProxim
 local lidarPcdPublisher = require('scripts/driver_assistance_angelo234/lidarPcdPublisher')
 local lidarPcdStream = require('scripts/driver_assistance_angelo234/lidarPcdStreamServer')
 
+-- New ADAS+ modules (stored on M to stay under 200-local limit)
+M._tsr = require('scripts/driver_assistance_angelo234/trafficSignRecognition')
+M._dp = require('scripts/driver_assistance_angelo234/drivingProfiles')
+M._evasive = require('scripts/driver_assistance_angelo234/evasiveSteering')
+M._park = require('scripts/driver_assistance_angelo234/autoParkAssist')
+
 local first_update = true
 
 local system_params = nil
@@ -66,6 +72,12 @@ local autopilot_ai_active = false
 local autopilot_current_target = nil
 local lane_centering_autopilot_block_notified = false
 
+-- New system states (stored on M to stay under 200-local limit)
+M._tsr_enabled = true
+M._evasive_enabled = false
+M._park_enabled = false
+M._driving_profile = "comfort"
+
 local autopilot_state = {
   disengage = nil,
   refresh = function() end
@@ -80,7 +92,9 @@ local timers = {
   other_systems = 0,
   hsa_system = 0,
   auto_headlight = 0,
-  virtual_lidar = 0
+  virtual_lidar = 0,
+  tsr_system = 0,
+  ui_data = 0,
 }
 local VIRTUAL_LIDAR_PHASES = 8
 local FRONT_LIDAR_PHASES = 4
@@ -1064,6 +1078,129 @@ local function toggleLidarLogging()
   ui_message("Lidar logs " .. msg)
 end
 
+-- Toggle Traffic Sign Recognition
+M.toggleTSRSystem = function()
+  if not extra_utils.getPart("traffic_sign_recognition_angelo234") then return end
+  M._tsr_enabled = not M._tsr_enabled
+  M._tsr.setWarningEnabled(M._tsr_enabled)
+  local state = M._tsr_enabled and "ON" or "OFF"
+  ui_message("Traffic Sign Recognition switched " .. state)
+end
+
+-- Toggle Evasive Steering Assist
+M.toggleEvasiveSteering = function()
+  if not extra_utils.getPart("evasive_steering_angelo234") then return end
+  M._evasive_enabled = not M._evasive_enabled
+  M._evasive.setEnabled(M._evasive_enabled)
+  local state = M._evasive_enabled and "ON" or "OFF"
+  ui_message("Evasive Steering Assist switched " .. state)
+end
+
+-- Toggle Auto Park Assist
+M.toggleAutoParkAssist = function()
+  if not extra_utils.getPart("auto_park_assist_angelo234") then return end
+  if M._park.isActive() then
+    M._park.abort()
+    M._park_enabled = false
+    ui_message("Auto Park Assist aborted")
+  else
+    M._park_enabled = true
+    local veh = be:getPlayerVehicle(0)
+    if veh then
+      M._park.startScanning(veh)
+      ui_message("Auto Park Assist: scanning...")
+    end
+  end
+end
+
+-- Cycle Driving Profile
+M.cycleDrivingProfile = function()
+  local profiles = M._dp.getAvailableProfiles()
+  local current = M._dp.getProfile()
+  local idx = 1
+  for i, name in ipairs(profiles) do
+    if name == current then
+      idx = i + 1
+      break
+    end
+  end
+  if idx > #profiles then idx = 1 end
+  local new_profile = profiles[idx]
+  M._dp.setProfile(new_profile)
+  M._driving_profile = new_profile
+  ui_message(string.format("Driving Profile: %s", M._dp.getProfileLabel(new_profile)))
+end
+
+-- Get ADAS status data for UI app
+M.getADASStatus = function()
+  local veh = be:getPlayerVehicle(0)
+  local veh_props = veh and extra_utils.getVehicleProperties(veh) or nil
+  local speed = veh_props and veh_props.speed or 0
+  local speed_kmh = speed * 3.6
+
+  local status = {
+    speed = speed_kmh,
+    speed_ms = speed,
+    fcm_active = extra_utils.getPart("forward_collision_mitigation_angelo234") and fcm_system_on or false,
+    rcm_active = extra_utils.getPart("reverse_collision_mitigation_angelo234") and rcm_system_on or false,
+    acc_active = extra_utils.getPart("acc_angelo234") and acc_system_on or false,
+    lane_centering_active = lane_centering_assist_on or false,
+    lane_centering_ai = lane_centering_ai_active or false,
+    autopilot_active = autopilot_system_on or false,
+    autopilot_nav = autopilotHasNavigationTarget() or false,
+    obstacle_aeb_active = obstacle_aeb_system_on or false,
+    tsr_active = extra_utils.getPart("traffic_sign_recognition_angelo234") and M._tsr_enabled or false,
+    evasive_steering_active = extra_utils.getPart("evasive_steering_angelo234") and M._evasive_enabled or false,
+    auto_park_active = M._park.isActive() or false,
+    auto_park_state = M._park.getState() or "idle",
+    auto_park_status = M._park.getStatusText() or "",
+    driving_profile = M._dp.getProfileLabel(M._driving_profile),
+    driving_profile_name = M._driving_profile,
+  }
+
+  -- TSR data
+  if M._tsr_enabled then
+    status.speed_limit = M._tsr.getDisplaySpeedLimit()
+    status.speed_limit_ms = M._tsr.getSpeedLimit()
+    status.speed_limit_active = M._tsr.isSpeedLimitActive()
+    status.speed_limit_source = M._tsr.getSpeedLimitSource()
+  end
+
+  -- ACC data
+  if acc_system_on and acc_system.getCurrentTargetSpeed then
+    local set_speed, ramped_speed, curve_limit = acc_system.getCurrentTargetSpeed()
+    status.acc_set_speed = set_speed and set_speed * 3.6 or nil
+    status.acc_ramped_speed = ramped_speed and ramped_speed * 3.6 or nil
+    status.acc_curve_limit = curve_limit and curve_limit * 3.6 or nil
+    status.acc_curve_detected = acc_system.isCurveDetected and acc_system.isCurveDetected() or false
+  end
+
+  -- Lane centering data
+  local lc_data = lane_centering_system.getLaneData and lane_centering_system.getLaneData()
+  if lc_data then
+    status.lane_offset = lc_data.offset
+    status.lane_heading = lc_data.heading
+    status.lane_width = lc_data.lane_width
+    status.on_road = lc_data.on_road
+  end
+
+  -- LiDAR part detection
+  status.has_lidar = extra_utils.getPart("lidar_angelo234") or extra_utils.getPart("lidar_aerial_angelo234") or false
+
+  return status
+end
+
+-- Send data to UI app
+M.sendDataToUI = function()
+  local status = M.getADASStatus()
+  -- Encode as JSON and send to all UI apps
+  local json = jsonEncode(status)
+  if gui and gui.sendSimpleMessage then
+    gui.sendSimpleMessage("adas_config", json)
+    gui.sendSimpleMessage("autopilot_vision", json)
+  end
+end
+
 local function isPlayerVehicle(veh)
   local i = 0
   while true do
@@ -1164,7 +1301,7 @@ local function getAllVehiclesPropertiesFromVELua(my_veh)
     and type(gearbox_mode_angelo234) ~= "table"
 end
 
-local yawSmooth = newExponentialSmoothing(10) --exponential smoothing for yaw rate
+M._yawSmooth = newExponentialSmoothing(10) --exponential smoothing for yaw rate
 
 local function processVELuaData()
   --Decode json results
@@ -1172,7 +1309,7 @@ local function processVELuaData()
   gearbox_mode_angelo234 = jsonDecode(gearbox_mode_angelo234)
 
   --Smoothes angular velocity
-  angular_speed_angelo234 = yawSmooth:get(angular_speed_angelo234)
+  angular_speed_angelo234 = M._yawSmooth:get(angular_speed_angelo234)
 end
 
 local function frontLidarLoop()
@@ -1815,10 +1952,58 @@ local function onUpdate(dt)
     --p:add("auto headlight update")
   end
 
+  -- Update TSR system at 1 Hz
+  if timers.tsr_system >= 1.0 then
+    if extra_utils.getPart("traffic_sign_recognition_angelo234") and M._tsr_enabled then
+      M._tsr.update(timers.tsr_system, my_veh)
+    end
+    timers.tsr_system = 0
+  end
+
+  -- Update Evasive Steering (needs obstacle data)
+  if extra_utils.getPart("evasive_steering_angelo234") and M._evasive_enabled then
+    -- Get obstacle data from front sensor or obstacle AEB
+    local obstacle_dist = nil
+    local obstacle_center = nil
+    local obstacle_vel = nil
+    if sensor_state.front and sensor_state.front[3] and #sensor_state.front[3] > 0 then
+      local closest_data = sensor_state.front[3][1]
+      obstacle_dist = closest_data.distance
+      obstacle_center = closest_data.other_pos
+      obstacle_vel = closest_data.other_vel
+    end
+    local evasive_steer = M._evasive.update(dt, my_veh, veh_props, obstacle_dist, obstacle_center, obstacle_vel)
+    if math.abs(evasive_steer) > 0.01 then
+      -- Apply evasive steering override
+      my_veh:queueLuaCommand(string.format("electrics.values.steeringOverride = %.6f", evasive_steer))
+    end
+  end
+
+  -- Update Auto Park Assist
+  if extra_utils.getPart("auto_park_assist_angelo234") and M._park_enabled then
+    local park_steer, park_status = M._park.update(dt, my_veh, veh_props)
+    if math.abs(park_steer) > 0.01 then
+      my_veh:queueLuaCommand(string.format("electrics.values.steeringOverride = %.6f", park_steer))
+    end
+  end
+
+  -- Apply driving profile parameters (periodic refresh)
+  if M._dp then
+    M._dp.applyCurrentProfile(system_params)
+  end
+
+  -- Send data to UI apps at 10 Hz
+  if timers.ui_data >= 0.1 then
+    M.sendDataToUI()
+    timers.ui_data = 0
+  end
+
   --Update timers for updating systems
   timers.other_systems = timers.other_systems + dt
   timers.hsa_system = timers.hsa_system + dt
   timers.auto_headlight = timers.auto_headlight + dt
+  timers.tsr_system = timers.tsr_system + dt
+  timers.ui_data = timers.ui_data + dt
 
   autopilot_state.refresh(dt, my_veh)
   updateVirtualLidar(dt, my_veh)

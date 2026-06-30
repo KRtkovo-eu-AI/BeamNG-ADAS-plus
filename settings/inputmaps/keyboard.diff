@@ -48,6 +48,26 @@
   "devicetype":"keyboard",
   "guid":"{6F1D2B61-D5A0-11CF-BFC7-444553540000}",
   "name":"Keyboard",
+  {
+      "action":"toggle_tsr",
+      "control":"numpad8"
+    },
+    {
+      "action":"toggle_evasive_steering",
+      "control":"numpad9"
+    },
+    {
+      "action":"toggle_auto_park",
+      "control":"numpad6"
+    },
+    {
+      "action":"cycle_driving_profile",
+      "control":"numpad3"
+    }
+  ],
+  "devicetype":"keyboard",
+  "guid":"{6F1D2B61-D5A0-11CF-BFC7-444553540000}",
+  "name":"Keyboard",
   "version":1,
   "vidpid":"6F1D2B61"
 }

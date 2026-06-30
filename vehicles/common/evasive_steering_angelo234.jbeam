@@ -1,0 +1,10 @@
+{
+    "evasive_steering_angelo234": {
+        "information":{
+            "authors":"KRtekTM",
+            "name":"Evasive Steering Assist",
+            "value":300,
+        },
+        "slotType" : "evasive_steering_angelo234",
+    },
+}

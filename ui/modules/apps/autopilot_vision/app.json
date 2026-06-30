@@ -1,0 +1,20 @@
+{
+  "author": "KRtekTM",
+  "css": {
+    "height": "400px",
+    "left": "800px",
+    "min-height": "200px",
+    "min-width": "300px",
+    "top": "50px",
+    "width": "500px"
+  },
+  "description": "Tesla-style Autopilot visualization. Displays lane lines, detected vehicles, traffic signs, and ADAS status overlay.",
+  "directive": "autopilotVisionApp",
+  "domElement": "<autopilot-vision-app></autopilot-vision-app>",
+  "css": "ui/modules/apps/autopilot_vision/app.css",
+  "name": "ADAS+ Autopilot Vision",
+  "types": [
+    "ui.apps.categories.examples"
+  ],
+  "version": "1.0.0"
+}

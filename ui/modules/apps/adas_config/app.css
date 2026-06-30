@@ -1,0 +1,197 @@
+.adas-config {
+  background: rgba(20, 20, 25, 0.95) !important;
+  color: #eee;
+  font-family: 'Segoe UI', Arial, sans-serif;
+  overflow: hidden;
+}
+
+.config-header {
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255,255,255,0.1);
+}
+
+.config-title {
+  font-size: 16px;
+  font-weight: bold;
+  display: block;
+}
+
+.config-subtitle {
+  font-size: 10px;
+  color: #888;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+}
+
+.config-scroll {
+  padding: 8px 14px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+/* Speed display */
+.status-section {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 0;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+}
+
+.speed-display {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.speed-value {
+  font-size: 36px;
+  font-weight: bold;
+  color: #fff;
+}
+
+.speed-unit {
+  font-size: 14px;
+  color: #888;
+}
+
+.speed-limit {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.sl-label {
+  font-size: 9px;
+  color: #888;
+  text-transform: uppercase;
+}
+
+.sl-value {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  font-size: 14px;
+  font-weight: bold;
+  color: #fff;
+}
+
+.sl-unit {
+  font-size: 10px;
+  color: #888;
+}
+
+/* Sections */
+.section {
+  padding: 8px 0;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+}
+
+.section-title {
+  font-size: 11px;
+  color: #888;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  margin-bottom: 8px;
+}
+
+/* Profile grid */
+.profile-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.profile-btn {
+  background: rgba(255,255,255,0.06);
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 6px;
+  padding: 8px;
+  color: #aaa;
+  cursor: pointer;
+  text-align: center;
+  transition: all 0.2s;
+}
+
+.profile-btn:hover {
+  background: rgba(255,255,255,0.1);
+}
+
+.profile-btn.active {
+  background: rgba(60, 180, 255, 0.15);
+  border-color: rgba(60, 180, 255, 0.5);
+  color: #fff;
+}
+
+.profile-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  margin-top: 2px;
+}
+
+/* Toggle rows */
+.toggle-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 0;
+}
+
+.toggle-label {
+  font-size: 13px;
+}
+
+.toggle-switch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  background: rgba(255,255,255,0.1);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 0.2s;
+}
+
+.toggle-switch.active {
+  background: rgba(60, 180, 255, 0.5);
+}
+
+.toggle-knob {
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  width: 16px;
+  height: 16px;
+  background: #ccc;
+  border-radius: 50%;
+  transition: all 0.2s;
+}
+
+.toggle-switch.active .toggle-knob {
+  left: 18px;
+  background: #fff;
+}
+
+/* Detail rows */
+.detail-row {
+  display: flex;
+  justify-content: space-between;
+  padding: 3px 0;
+  font-size: 12px;
+}
+
+.detail-row span:first-child {
+  color: #888;
+}
+
+.status-ok {
+  color: #4caf50;
+}
+
+.status-warn {
+  color: #ff9800;
+}
