@@ -13,38 +13,71 @@ veh_accs_angelo234 = {}
 
 local M = {}
 
+rawset(_G, 'input_throttle_angelo234', rawget(_G, 'input_throttle_angelo234') or 0)
+rawset(_G, 'input_brake_angelo234', rawget(_G, 'input_brake_angelo234') or 0)
+rawset(_G, 'input_clutch_angelo234', rawget(_G, 'input_clutch_angelo234') or 0)
+rawset(_G, 'input_parkingbrake_angelo234', rawget(_G, 'input_parkingbrake_angelo234') or 0)
+rawset(_G, 'angular_speed_angelo234', rawget(_G, 'angular_speed_angelo234') or 0)
+rawset(_G, 'rotation_angelo234', rawget(_G, 'rotation_angelo234') or vec3(0, 0, 0))
+
 -- Expose the extension instance through the legacy global name that other
 -- driver assistance modules expect. Some modules (such as the forward
 -- collision mitigation system) reference
 -- `scripts_driver__assistance__angelo234_extension` directly and crash if it
--- is missing.  When the extension is loaded we immediately publish the module
--- table under that global so that dependent modules can safely call back into
--- the extension without needing to guard against a missing reference.
-rawset(_G, 'scripts_driver__assistance__angelo234_extension', M)
-rawset(_G, 'laneCenteringPrevEnableElectrics', nil)
-rawset(_G, 'autopilotPrevEnableElectrics', nil)
+-- is missing.  We publish the module table under that global after the IIFE
+-- completes so M is fully populated before any dependent module accesses it.
+-- IIFE wrapping all module code to avoid LuaJIT's 200-local-variable limit
+-- in the main chunk (LJ_MAX_SLOTS = 200).  Everything except M and the
+-- veh_accs_angelo234 global lives inside this scope.
+-- The IIFE is wrapped in pcall to catch any init errors gracefully, preventing
+-- BeamNG's extension system from caching a "previous error" state.
+;(function()
+local initOk, initErr = pcall(function()
 
-local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
+-- Load a sub-module using loadfile instead of require.
+-- This completely bypasses BeamNG's extension system, which would otherwise
+-- intercept require() calls matching extension path patterns and cause
+-- re-entrant loading errors ("loop or previous error").
+-- After loading, each module is cached in package.loaded so that internal
+-- require() calls from sub-modules find them without hitting the filesystem.
+local function loadModule(name)
+    local modPath = 'scripts/driver_assistance_angelo234/' .. name .. '.lua'
+    local chunk, loadErr = loadfile(modPath)
+    if not chunk then
+        print('[adas] WARNING: failed to load "' .. name .. '": ' .. tostring(loadErr))
+        return nil
+    end
+    local ok, mod = pcall(chunk)
+    if not ok then
+        print('[adas] WARNING: error in "' .. name .. '": ' .. tostring(mod))
+        return nil
+    end
+    -- Make module findable by sub-module require() calls
+    package.loaded['scripts/driver_assistance_angelo234/' .. name] = mod
+    return mod
+end
 
-local sensor_system = require('scripts/driver_assistance_angelo234/sensorSystem')
-local fcm_system = require('scripts/driver_assistance_angelo234/forwardCollisionMitigationSystem')
-local rcm_system = require('scripts/driver_assistance_angelo234/reverseCollisionMitigationSystem')
-local acc_system = require('scripts/driver_assistance_angelo234/accSystem')
-local hsa_system = require('scripts/driver_assistance_angelo234/hillStartAssistSystem')
-local auto_headlight_system = require('scripts/driver_assistance_angelo234/autoHeadlightSystem')
-local logger = require('scripts/driver_assistance_angelo234/logger')
-local obstacle_aeb_system = require('scripts/driver_assistance_angelo234/obstacleBrakingSystem')
-local lane_centering_system = require('scripts/driver_assistance_angelo234/laneCenteringAssistSystem')
-local virtual_lidar = require('scripts/driver_assistance_angelo234/virtualLidar')
-local drift_proximity = require('scripts/driver_assistance_angelo234/driftProximity')
-local lidarPcdPublisher = require('scripts/driver_assistance_angelo234/lidarPcdPublisher')
-local lidarPcdStream = require('scripts/driver_assistance_angelo234/lidarPcdStreamServer')
+local extra_utils = loadModule('extraUtils')
+local sensor_system = loadModule('sensorSystem')
+local fcm_system = loadModule('forwardCollisionMitigationSystem')
+local rcm_system = loadModule('reverseCollisionMitigationSystem')
+local acc_system = loadModule('accSystem')
+local hsa_system = loadModule('hillStartAssistSystem')
+local auto_headlight_system = loadModule('autoHeadlightSystem')
+local logger = loadModule('logger')
+local obstacle_aeb_system = loadModule('obstacleBrakingSystem')
+local lane_centering_system = loadModule('laneCenteringAssistSystem')
+local virtual_lidar = loadModule('virtualLidar')
+local drift_proximity = loadModule('driftProximity')
+local lidarPcdPublisher = loadModule('lidarPcdPublisher')
+local lidarPcdStream = loadModule('lidarPcdStreamServer')
 
 -- New ADAS+ modules (stored on M to stay under 200-local limit)
-M._tsr = require('scripts/driver_assistance_angelo234/trafficSignRecognition')
-M._dp = require('scripts/driver_assistance_angelo234/drivingProfiles')
-M._evasive = require('scripts/driver_assistance_angelo234/evasiveSteering')
-M._park = require('scripts/driver_assistance_angelo234/autoParkAssist')
+M._tsr = loadModule('trafficSignRecognition')
+M._dp = loadModule('drivingProfiles')
+M._evasive = loadModule('evasiveSteering')
+M._park = loadModule('autoParkAssist')
+M._overtakeAssist = loadModule('overtakeAssist')
 
 local first_update = true
 
@@ -77,6 +110,8 @@ M._tsr_enabled = true
 M._evasive_enabled = false
 M._park_enabled = false
 M._driving_profile = "comfort"
+M._overtake_enabled = true
+M._overtake_toggle_block = false
 
 local autopilot_state = {
   disengage = nil,
@@ -253,43 +288,44 @@ lidarPcdPublisher.setEnabled(false)
 
 local maybePublishVirtualLidarPcd
 
-local VEHICLE_POINT_MIN_SPACING = 0.3
-local VEHICLE_POINT_MAX_SPACING = 2.0
-local VEHICLE_POINT_MAX_STEPS = 20
-local VIRTUAL_LIDAR_H_FOV = math.rad(360)
-local VIRTUAL_LIDAR_V_FOV = math.rad(40)
-local VIRTUAL_LIDAR_H_RES = 60
-local VIRTUAL_LIDAR_V_RES = 15
-local VIRTUAL_LIDAR_MAX_RAYS = 80
-local FRONT_LIDAR_MAX_RAYS = 120
-local VIRTUAL_LIDAR_H_STEP = VIRTUAL_LIDAR_H_FOV / math.max(1, VIRTUAL_LIDAR_H_RES - 1)
-local VIRTUAL_LIDAR_V_STEP = VIRTUAL_LIDAR_V_FOV / math.max(1, VIRTUAL_LIDAR_V_RES - 1)
-local VIRTUAL_LIDAR_FRONT_EXTENSION = 120
-local VIRTUAL_LIDAR_SIDE_EXTENSION = 60
-local VIRTUAL_LIDAR_REAR_EXTENSION = 40
-local LIDAR_GROUND_THRESHOLD = -1.5
-local LIDAR_LOW_OBJECT_BAND = 1.0
-
-local AERIAL_LIDAR_PART_NAME = 'lidar_aerial_angelo234'
-local AERIAL_LIDAR_SCAN_RANGE = 420
-local AERIAL_LIDAR_MIN_RANGE = 0.45
-local AERIAL_LIDAR_H_FOV = math.rad(360)
-local AERIAL_LIDAR_V_FOV = math.rad(160)
-local AERIAL_LIDAR_H_RES = 144
-local AERIAL_LIDAR_V_RES = 72
-local AERIAL_LIDAR_MAX_RAYS = 720
-local AERIAL_LIDAR_UPDATE_INTERVAL = 1.0 / 8.0
-local AERIAL_LIDAR_MOUNT_OFFSET = 0.8
-local AERIAL_LIDAR_SELF_MARGIN = 0.55
-local AERIAL_LIDAR_GROUND_ALIGNMENT = 0.72
-local AERIAL_LIDAR_GROUND_MIN_DEPTH = 1.0
-local AERIAL_LIDAR_MAIN_ALIGNMENT = 0.12
-local AERIAL_LIDAR_MIN_DOWN_ALIGNMENT = -0.05
-local AERIAL_LIDAR_ABOVE_SENSOR_LIMIT = 0.75
-local AERIAL_LIDAR_FRAME_MAX_AGE = 0.65
-local AERIAL_LIDAR_MAX_FRAME_TRANSLATION = 15.0
-local AERIAL_LIDAR_MAX_FRAME_TILT = math.rad(24)
-local AERIAL_LIDAR_GHOST_BIN_SIZE = 0.12
+local C = {
+  VEHICLE_POINT_MIN_SPACING = 0.3,
+  VEHICLE_POINT_MAX_SPACING = 2.0,
+  VEHICLE_POINT_MAX_STEPS = 20,
+  VIRTUAL_LIDAR_H_FOV = math.rad(360),
+  VIRTUAL_LIDAR_V_FOV = math.rad(40),
+  VIRTUAL_LIDAR_H_RES = 60,
+  VIRTUAL_LIDAR_V_RES = 15,
+  VIRTUAL_LIDAR_MAX_RAYS = 80,
+  FRONT_LIDAR_MAX_RAYS = 120,
+  VIRTUAL_LIDAR_FRONT_EXTENSION = 120,
+  VIRTUAL_LIDAR_SIDE_EXTENSION = 60,
+  VIRTUAL_LIDAR_REAR_EXTENSION = 40,
+  LIDAR_GROUND_THRESHOLD = -1.5,
+  LIDAR_LOW_OBJECT_BAND = 1.0,
+  AERIAL_LIDAR_PART_NAME = 'lidar_aerial_angelo234',
+  AERIAL_LIDAR_SCAN_RANGE = 420,
+  AERIAL_LIDAR_MIN_RANGE = 0.45,
+  AERIAL_LIDAR_H_FOV = math.rad(360),
+  AERIAL_LIDAR_V_FOV = math.rad(160),
+  AERIAL_LIDAR_H_RES = 144,
+  AERIAL_LIDAR_V_RES = 72,
+  AERIAL_LIDAR_MAX_RAYS = 720,
+  AERIAL_LIDAR_UPDATE_INTERVAL = 1.0 / 8.0,
+  AERIAL_LIDAR_MOUNT_OFFSET = 0.8,
+  AERIAL_LIDAR_SELF_MARGIN = 0.55,
+  AERIAL_LIDAR_GROUND_ALIGNMENT = 0.72,
+  AERIAL_LIDAR_GROUND_MIN_DEPTH = 1.0,
+  AERIAL_LIDAR_MAIN_ALIGNMENT = 0.12,
+  AERIAL_LIDAR_MIN_DOWN_ALIGNMENT = -0.05,
+  AERIAL_LIDAR_ABOVE_SENSOR_LIMIT = 0.75,
+  AERIAL_LIDAR_FRAME_MAX_AGE = 0.65,
+  AERIAL_LIDAR_MAX_FRAME_TRANSLATION = 15.0,
+  AERIAL_LIDAR_MAX_FRAME_TILT = math.rad(24),
+  AERIAL_LIDAR_GHOST_BIN_SIZE = 0.12
+}
+C.VIRTUAL_LIDAR_H_STEP = C.VIRTUAL_LIDAR_H_FOV / math.max(1, C.VIRTUAL_LIDAR_H_RES - 1)
+C.VIRTUAL_LIDAR_V_STEP = C.VIRTUAL_LIDAR_V_FOV / math.max(1, C.VIRTUAL_LIDAR_V_RES - 1)
 
 local function resetAerialDeskewState()
   aerial_lidar_frame_times = {}
@@ -377,9 +413,58 @@ local function init(player)
   end
 end
 
+-- Register our actions with core_input_actions and force a binding reload.
+-- This is needed because the action JSON file inside a mod zip may not be
+-- discovered by FS:findFiles before the action cache is populated at startup.
+local function registerActionsWithCore()
+  if not core_input_actions then return end
+  local actions_tbl = core_input_actions.getActiveActions()
+  if not actions_tbl then return end
+
+  local our_actions = {
+    toggle_fwd_aeb = { title="Toggle Forward Collision Mitigation", desc="Turns on or off Forward Collision Mitigation System", order=200, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleFCMSystem()", source="mod/json" },
+    toggle_rev_aeb = { title="Toggle Reverse Collision Mitigation", desc="Turns on or off Reverse Collision Mitigation System", order=201, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleRCMSystem()", source="mod/json" },
+    toggle_obstacle_aeb = { title="Toggle Obstacle Collision Mitigation", desc="Turns on or off Obstacle Collision Mitigation", order=202, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleObstacleAEBSystem()", source="mod/json" },
+    toggle_acc = { title="Toggle Adaptive Cruise Control", desc="Turns on or off Adaptive Cruise Control (ACC)", order=203, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleACCSystem()", source="mod/json" },
+    set_acc_speed = { title="Adaptive Cruise Control Set Speed", desc="Sets Adaptive Cruise Control Speed", order=204, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.setACCSpeed()", source="mod/json" },
+    inc_acc_speed = { title="Adaptive Cruise Control Speed +", desc="Increases Adaptive Cruise Control Speed", order=205, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.changeACCSpeed(5)", source="mod/json" },
+    dec_acc_speed = { title="Adaptive Cruise Control Speed -", desc="Decreases Adaptive Cruise Control Speed", order=206, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.changeACCSpeed(-5)", source="mod/json" },
+    inc_acc_dist = { title="Adaptive Cruise Control Following Distance +", desc="Increases Adaptive Cruise Control Following Distance", order=207, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.changeACCFollowingDistance(0.5)", source="mod/json" },
+    dec_acc_dist = { title="Adaptive Cruise Control Following Distance -", desc="Decreases Adaptive Cruise Control Following Distance", order=208, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.changeACCFollowingDistance(-0.5)", source="mod/json" },
+    toggle_autopilot_assist = { title="Toggle Autopilot", desc="Enables or disables Autopilot", order=209, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleAutopilotSystem()", source="mod/json" },
+    toggle_lane_centering_assist = { title="Toggle Lane Centering Assist", desc="Turns on or off Lane Centering Assist", order=210, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleLaneCenteringSystem()", source="mod/json" },
+    toggle_tsr = { title="Toggle Traffic Sign Recognition", desc="Turns on or off Traffic Sign Recognition (TSR)", order=211, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleTSRSystem()", source="mod/json" },
+    toggle_evasive_steering = { title="Toggle Evasive Steering Assist", desc="Turns on or off Evasive Steering Assist", order=212, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleEvasiveSteering()", source="mod/json" },
+    toggle_auto_park = { title="Toggle Auto Park Assist", desc="Starts or aborts automatic parking", order=213, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleAutoParkAssist()", source="mod/json" },
+    cycle_driving_profile = { title="Cycle Driving Profile", desc="Cycle through Comfort, Sport, Eco, Custom", order=214, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.cycleDrivingProfile()", source="mod/json" },
+    toggle_overtake = { title="Toggle Overtake Assist", desc="Initiates or aborts automatic overtaking maneuver", order=215, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleOvertake()", source="mod/json" },
+  }
+
+  local dirty = false
+  for name, def in pairs(our_actions) do
+    if not actions_tbl[name] then
+      actions_tbl[name] = def
+      dirty = true
+    end
+  end
+
+  if dirty then
+    -- Clear the normal actions cache so the JSON file is also re-read for other consumers
+    if core_input_actions.onFileChanged then
+      core_input_actions.onFileChanged("/lua/ge/extensions/core/input/actions/input_actions_driver_assistance_angelo234.json")
+    end
+    -- Force bindings to re-process against the updated action table
+    if core_input_bindings and core_input_bindings.onFileChanged then
+      core_input_bindings.onFileChanged("/settings/inputmaps/keyboard.diff")
+    end
+  end
+end
+
 local function onExtensionLoaded()
   init(0)
   ensureVirtualLidarStreamServer()
+  -- Register actions & reload bindings (mod zip mounts after core actions are loaded)
+  registerActionsWithCore()
 end
 
 local function onVehicleSwitched(_oid, _nid, player)
@@ -436,6 +521,13 @@ local function toggleObstacleAEBSystem()
   obstacle_aeb_system_on = not obstacle_aeb_system_on
   local state = obstacle_aeb_system_on and "ON" or "OFF"
   ui_message("Obstacle Collision AEB switched " .. state)
+end
+
+local function toggleOvertake()
+  M._overtake_enabled = not M._overtake_enabled
+  M._overtakeAssist.setEnabled(M._overtake_enabled)
+  local state = M._overtake_enabled and "ON" or "OFF"
+  ui_message("Overtake Assist switched " .. state)
 end
 
 local function hasLaneCenteringAssistPart()
@@ -1131,6 +1223,19 @@ M.cycleDrivingProfile = function()
   ui_message(string.format("Driving Profile: %s", M._dp.getProfileLabel(new_profile)))
 end
 
+-- Set a specific driving profile by name
+M.setDrivingProfile = function(name)
+  local profiles = M._dp.getAvailableProfiles()
+  for _, pname in ipairs(profiles) do
+    if pname == name then
+      M._dp.setProfile(name)
+      M._driving_profile = name
+      ui_message(string.format("Driving Profile: %s", M._dp.getProfileLabel(name)))
+      return
+    end
+  end
+end
+
 -- Get ADAS status data for UI app
 M.getADASStatus = function()
   local veh = be:getPlayerVehicle(0)
@@ -1175,6 +1280,13 @@ M.getADASStatus = function()
     status.acc_curve_detected = acc_system.isCurveDetected and acc_system.isCurveDetected() or false
   end
 
+  -- ACC following time (for UI display)
+  if acc_system.getFollowingTime then
+    status.following_time = acc_system.getFollowingTime()
+  else
+    status.following_time = 1.0
+  end
+
   -- Lane centering data
   local lc_data = lane_centering_system.getLaneData and lane_centering_system.getLaneData()
   if lc_data then
@@ -1184,8 +1296,163 @@ M.getADASStatus = function()
     status.on_road = lc_data.on_road
   end
 
+  -- Multi-lane and road edge data for UI visualization
+  if lane_centering_system.getLaneOffsets then
+    local offsets = lane_centering_system.getLaneOffsets()
+    if offsets and #offsets > 0 then
+      local offs = {}
+      for _, v in ipairs(offsets) do table.insert(offs, v) end
+      status.lane_offsets = offs
+    end
+  end
+  if lane_centering_system.getRoadEdges then
+    local edges = lane_centering_system.getRoadEdges()
+    if edges then
+      status.road_left_edge = edges.left
+      status.road_right_edge = edges.right
+    end
+  end
+
+  -- Overtake assist state
+  status.overtake_state = M._overtakeAssist.getState()
+  status.overtake_active = M._overtakeAssist.isActive()
+  status.overtake_direction = M._overtakeAssist.getDirection()
+
+  -- Road preview waypoints (sampled along the road ahead for curvature rendering)
+  if veh_props then
+    local preview = {}
+    local seg = extra_utils.getWaypointStartEndAdvanced(veh_props, veh_props, veh_props.front_pos, nil)
+    if seg and seg.start_wp and seg.end_wp then
+      -- Walk the road graph ahead by following links
+      local visited = {}
+      local points = {}
+      local current_wp = seg.end_wp
+      local prev_wp = seg.start_wp
+      local steps = 0
+      local max_steps = 8
+
+      -- Add the two current waypoint positions first
+      if seg.start_wp_pos then
+        table.insert(points, seg.start_wp_pos)
+      end
+      if seg.end_wp_pos then
+        table.insert(points, seg.end_wp_pos)
+      end
+
+      -- Walk the graph forward
+      while steps < max_steps and current_wp and not visited[current_wp] do
+        visited[current_wp] = true
+        local links = extra_utils.getGraphLinks(current_wp)
+        if not links then break end
+        local next_wp = nil
+        for neighbor, _ in pairs(links) do
+          if neighbor ~= prev_wp then
+            local link_data = extra_utils.getGraphLinkData(current_wp, neighbor)
+            if link_data and link_data.oneWay ~= 0 then
+              next_wp = neighbor
+              break
+            end
+          end
+        end
+        if not next_wp then break end
+        local node = extra_utils.getMapNode(next_wp)
+        if not node then break end
+        -- node may be a table {pos=vec3,...} or a raw cdata vec3
+        local node_pos = (type(node) == "table" and node.pos) or node
+        table.insert(points, node_pos)
+        prev_wp = current_wp
+        current_wp = next_wp
+        steps = steps + 1
+      end
+
+      -- Convert points to local coordinates
+      for _, pt in ipairs(points) do
+        -- pt may be a cdata vec3 or a node table with .pos field
+        local vec = (type(pt) == "table" and pt.pos) or pt
+        local rel = vec - veh_props.front_pos
+        local local_x = rel:dot(veh_props.dir_right)
+        local local_y = rel:dot(veh_props.dir)
+        if local_y > 0 then
+          table.insert(preview, { x = local_x, y = local_y })
+        end
+      end
+    end
+    status.road_preview = #preview > 0 and preview or nil
+
+    -- Traffic light detection (scan for traffic light objects ahead)
+    local lights = {}
+    local my_pos = veh_props.center_pos
+    local look_ahead = veh_props.dir * 100
+    for i = 0, be:getObjectCount() - 1 do
+      local obj = be:getObject(i)
+      if obj and obj:getJBeamFilename() then
+        local name = obj:getJBeamFilename():lower()
+        if name:find("traffic_light") or name:find("trafficlight") or name:find("traffic-light") then
+          local obj_pos = obj:getPosition()
+          if obj_pos then
+            local rel = obj_pos - my_pos
+            local dist = rel:length()
+            if dist < 100 then
+              local local_y = rel:dot(veh_props.dir)
+              if local_y > -5 and local_y < 80 then
+                local local_x = rel:dot(veh_props.dir_right)
+                local r = 0; local g = 0; local b = 1
+                local has_light = obj:getElectrics()
+                if has_light then
+                  local state_val = has_light.light_state or 0
+                  if state_val == 1 then r = 1; g = 0; b = 0
+                  elseif state_val == 2 then r = 1; g = 1; b = 0
+                  else r = 0; g = 1; b = 0 end
+                end
+                table.insert(lights, {
+                  x = local_x, y = local_y, dist = dist,
+                  r = r, g = g, b = b
+                })
+              end
+            end
+          end
+        end
+      end
+    end
+    status.traffic_lights = #lights > 0 and lights or nil
+  end
+
   -- LiDAR part detection
   status.has_lidar = extra_utils.getPart("lidar_angelo234") or extra_utils.getPart("lidar_aerial_angelo234") or false
+
+  -- Nearby vehicles for UI visualization
+  if veh_props then
+    local my_pos = veh_props.center_pos
+    local my_dir = veh_props.dir
+    local my_right = veh_props.dir_right
+    local nearby = {}
+    local search_radius = 80
+    for i = 0, be:getObjectCount() - 1 do
+      local other = be:getObject(i)
+      if other and other:getID() ~= veh:getID() and other:getJBeamFilename() ~= "unicycle" then
+        local other_props = extra_utils.getVehicleProperties(other)
+        if other_props and not extra_utils.isVehicleGhost(other, other_props) then
+          local rel = other_props.center_pos - my_pos
+          local dist = rel:length()
+          if dist < search_radius then
+            local local_x = rel:dot(my_right)
+            local local_y = rel:dot(my_dir)
+            local other_speed_kmh = other_props.speed * 3.6
+            -- Heading: dot product of other's direction with forward (1=same, -1=opposite)
+            local heading_dot = my_dir:dot(other_props.dir)
+            table.insert(nearby, {
+              x = local_x,
+              y = local_y,
+              speed = other_speed_kmh,
+              heading = heading_dot,
+              id = other_props.id
+            })
+          end
+        end
+      end
+    end
+    status.nearby_vehicles = nearby
+  end
 
   return status
 end
@@ -1193,7 +1460,6 @@ end
 -- Send data to UI app
 M.sendDataToUI = function()
   local status = M.getADASStatus()
-  -- Encode as JSON and send to all UI apps
   local json = jsonEncode(status)
   if gui and gui.sendSimpleMessage then
     gui.sendSimpleMessage("adas_config", json)
@@ -1331,7 +1597,7 @@ local function frontLidarLoop()
             up = up
           }
           local base_dist = aeb_params.sensor_max_distance
-          local front_dist = base_dist + VIRTUAL_LIDAR_FRONT_EXTENSION
+          local front_dist = base_dist + C.VIRTUAL_LIDAR_FRONT_EXTENSION
           local hits = virtual_lidar.scan(
             origin,
             dir,
@@ -1346,11 +1612,11 @@ local function frontLidarLoop()
             {
               hStart = front_lidar_phase,
               hStep = FRONT_LIDAR_PHASES,
-              maxRays = FRONT_LIDAR_MAX_RAYS
+              maxRays = C.FRONT_LIDAR_MAX_RAYS
             }
           )
-          local groundThreshold = LIDAR_GROUND_THRESHOLD
-          local lowObjectMin = groundThreshold - LIDAR_LOW_OBJECT_BAND
+          local groundThreshold = C.LIDAR_GROUND_THRESHOLD
+          local lowObjectMin = groundThreshold - C.LIDAR_LOW_OBJECT_BAND
           local current_cloud = {}
           local low_cloud = {}
           for _, p in ipairs(hits) do
@@ -1390,7 +1656,7 @@ front_lidar_thread = coroutine.create(frontLidarLoop)
 
 local function updateAirborneVirtualLidar(dt, veh)
   aerial_lidar_clock = aerial_lidar_clock + dt
-  local interval = AERIAL_LIDAR_UPDATE_INTERVAL or (1.0 / 20.0)
+  local interval = C.AERIAL_LIDAR_UPDATE_INTERVAL or (1.0 / 20.0)
   local function clearAerialFrame(index)
     if not index then return end
     virtual_lidar_frames[index] = nil
@@ -1413,7 +1679,7 @@ local function updateAirborneVirtualLidar(dt, veh)
         local upLen = upVec:length()
         if upLen >= 1e-6 then
           local upNorm = upVec * (1 / upLen)
-          local origin = vec3(pos.x, pos.y, pos.z) - upNorm * AERIAL_LIDAR_MOUNT_OFFSET
+          local origin = vec3(pos.x, pos.y, pos.z) - upNorm * C.AERIAL_LIDAR_MOUNT_OFFSET
           virtual_lidar_frames[frameIndex] = {
             origin = origin,
             dir = dir,
@@ -1425,17 +1691,17 @@ local function updateAirborneVirtualLidar(dt, veh)
             origin,
             -upNorm,
             dir,
-            AERIAL_LIDAR_SCAN_RANGE,
-            AERIAL_LIDAR_H_FOV,
-            AERIAL_LIDAR_V_FOV,
-            AERIAL_LIDAR_H_RES,
-            AERIAL_LIDAR_V_RES,
-            AERIAL_LIDAR_MIN_RANGE,
+            C.AERIAL_LIDAR_SCAN_RANGE,
+            C.AERIAL_LIDAR_H_FOV,
+            C.AERIAL_LIDAR_V_FOV,
+            C.AERIAL_LIDAR_H_RES,
+            C.AERIAL_LIDAR_V_RES,
+            C.AERIAL_LIDAR_MIN_RANGE,
             veh:getID(),
             {
               hStart = virtual_lidar_phase,
               hStep = VIRTUAL_LIDAR_PHASES,
-              maxRays = AERIAL_LIDAR_MAX_RAYS,
+              maxRays = C.AERIAL_LIDAR_MAX_RAYS,
               includeDynamic = false
             }
           ) or {}
@@ -1456,9 +1722,9 @@ local function updateAirborneVirtualLidar(dt, veh)
           local function insideSelf(pt)
             if not self_bb or not self_axes then return false end
             local rel = pt - self_center
-            return math.abs(rel:dot(self_axes[1])) <= self_half.x + AERIAL_LIDAR_SELF_MARGIN
-              and math.abs(rel:dot(self_axes[2])) <= self_half.y + AERIAL_LIDAR_SELF_MARGIN
-              and math.abs(rel:dot(self_axes[3])) <= self_half.z + AERIAL_LIDAR_SELF_MARGIN
+            return math.abs(rel:dot(self_axes[1])) <= self_half.x + C.AERIAL_LIDAR_SELF_MARGIN
+              and math.abs(rel:dot(self_axes[2])) <= self_half.y + C.AERIAL_LIDAR_SELF_MARGIN
+              and math.abs(rel:dot(self_axes[3])) <= self_half.z + C.AERIAL_LIDAR_SELF_MARGIN
           end
 
           local main_cloud = {}
@@ -1481,17 +1747,17 @@ local function updateAirborneVirtualLidar(dt, veh)
                 if relLen > 1e-6 then
                   local relNorm = rel * (1 / relLen)
                   local downAlignment = -(relNorm:dot(up))
-                  local aboveSensor = point.z > AERIAL_LIDAR_ABOVE_SENSOR_LIMIT
-                  local upward = downAlignment <= AERIAL_LIDAR_MIN_DOWN_ALIGNMENT
-                  local tooClose = relLen <= (AERIAL_LIDAR_MIN_RANGE + 1e-3)
+                  local aboveSensor = point.z > C.AERIAL_LIDAR_ABOVE_SENSOR_LIMIT
+                  local upward = downAlignment <= C.AERIAL_LIDAR_MIN_DOWN_ALIGNMENT
+                  local tooClose = relLen <= (C.AERIAL_LIDAR_MIN_RANGE + 1e-3)
                   if not (aboveSensor or upward or tooClose) then
-                    if downAlignment >= AERIAL_LIDAR_GROUND_ALIGNMENT and point.z <= -AERIAL_LIDAR_GROUND_MIN_DEPTH then
+                    if downAlignment >= C.AERIAL_LIDAR_GROUND_ALIGNMENT and point.z <= -C.AERIAL_LIDAR_GROUND_MIN_DEPTH then
                       ground_cloud[#ground_cloud + 1] = point
-                    elseif downAlignment >= AERIAL_LIDAR_MAIN_ALIGNMENT or point.z <= -AERIAL_LIDAR_GROUND_MIN_DEPTH * 0.5 then
+                    elseif downAlignment >= C.AERIAL_LIDAR_MAIN_ALIGNMENT or point.z <= -C.AERIAL_LIDAR_GROUND_MIN_DEPTH * 0.5 then
                       main_cloud[#main_cloud + 1] = point
                     end
                   end
-                elseif point.z <= -AERIAL_LIDAR_GROUND_MIN_DEPTH * 0.5 then
+                elseif point.z <= -C.AERIAL_LIDAR_GROUND_MIN_DEPTH * 0.5 then
                   main_cloud[#main_cloud + 1] = point
                 end
               end
@@ -1525,7 +1791,7 @@ end
 
 local function updateVirtualLidar(dt, veh)
   local groundPart = extra_utils.getPart("lidar_angelo234")
-  local aerialPart = extra_utils.getPart(AERIAL_LIDAR_PART_NAME)
+  local aerialPart = extra_utils.getPart(C.AERIAL_LIDAR_PART_NAME)
 
   if aerialPart and not groundPart then
     if last_virtual_lidar_variant ~= 'aerial' then
@@ -1579,9 +1845,9 @@ local function updateVirtualLidar(dt, veh)
       }
       local base_dist = aeb_params.sensor_max_distance
       -- extend coverage beyond the base sensor range to match LiDAR reach
-      local front_dist = base_dist + VIRTUAL_LIDAR_FRONT_EXTENSION
-      local rear_dist = base_dist + VIRTUAL_LIDAR_REAR_EXTENSION
-      local side_dist = base_dist + VIRTUAL_LIDAR_SIDE_EXTENSION
+      local front_dist = base_dist + C.VIRTUAL_LIDAR_FRONT_EXTENSION
+      local rear_dist = base_dist + C.VIRTUAL_LIDAR_REAR_EXTENSION
+      local side_dist = base_dist + C.VIRTUAL_LIDAR_SIDE_EXTENSION
       local scan_range = math.max(front_dist, rear_dist, side_dist)
       local ANG_FRONT = 95
       local ANG_REAR = 120
@@ -1590,16 +1856,16 @@ local function updateVirtualLidar(dt, veh)
         dir,
         up,
         scan_range,
-        VIRTUAL_LIDAR_H_FOV,
-        VIRTUAL_LIDAR_V_FOV,
-        VIRTUAL_LIDAR_H_RES,
-        VIRTUAL_LIDAR_V_RES,
+        C.VIRTUAL_LIDAR_H_FOV,
+        C.VIRTUAL_LIDAR_V_FOV,
+        C.VIRTUAL_LIDAR_H_RES,
+        C.VIRTUAL_LIDAR_V_RES,
         0,
         veh:getID(),
         {
           hStart = virtual_lidar_phase,
           hStep = VIRTUAL_LIDAR_PHASES,
-          maxRays = VIRTUAL_LIDAR_MAX_RAYS,
+          maxRays = C.VIRTUAL_LIDAR_MAX_RAYS,
           includeDynamic = false
         }
       )
@@ -1666,16 +1932,16 @@ local function updateVirtualLidar(dt, veh)
         local planarDist = math.max(0.5, math.sqrt(forwardDist * forwardDist + sideDist * sideDist))
         local heightOffset = math.abs(relCenter:dot(up))
         local function clampSpacing(value)
-          if value < VEHICLE_POINT_MIN_SPACING then return VEHICLE_POINT_MIN_SPACING end
-          if value > VEHICLE_POINT_MAX_SPACING then return VEHICLE_POINT_MAX_SPACING end
+          if value < C.VEHICLE_POINT_MIN_SPACING then return C.VEHICLE_POINT_MIN_SPACING end
+          if value > C.VEHICLE_POINT_MAX_SPACING then return C.VEHICLE_POINT_MAX_SPACING end
           return value
         end
-        local spacing_x = clampSpacing(planarDist * math.tan(VIRTUAL_LIDAR_H_STEP))
-        local spacing_y = clampSpacing(planarDist * math.tan(VIRTUAL_LIDAR_V_STEP) + heightOffset * math.tan(VIRTUAL_LIDAR_V_STEP))
+        local spacing_x = clampSpacing(planarDist * math.tan(C.VIRTUAL_LIDAR_H_STEP))
+        local spacing_y = clampSpacing(planarDist * math.tan(C.VIRTUAL_LIDAR_V_STEP) + heightOffset * math.tan(C.VIRTUAL_LIDAR_V_STEP))
         local function stepsForHalfSpan(halfSpan, spacing)
-          local steps = math.floor(halfSpan / math.max(spacing, VEHICLE_POINT_MIN_SPACING) + 0.5)
+          local steps = math.floor(halfSpan / math.max(spacing, C.VEHICLE_POINT_MIN_SPACING) + 0.5)
           if steps < 1 then steps = 1 end
-          if steps > VEHICLE_POINT_MAX_STEPS then steps = VEHICLE_POINT_MAX_STEPS end
+          if steps > C.VEHICLE_POINT_MAX_STEPS then steps = C.VEHICLE_POINT_MAX_STEPS end
           return steps
         end
         local steps_x = stepsForHalfSpan(half_extents.x, spacing_x)
@@ -1726,8 +1992,8 @@ local function updateVirtualLidar(dt, veh)
         end
       end
 
-      local groundThreshold = LIDAR_GROUND_THRESHOLD
-      local lowObjectMin = groundThreshold - LIDAR_LOW_OBJECT_BAND
+      local groundThreshold = C.LIDAR_GROUND_THRESHOLD
+      local lowObjectMin = groundThreshold - C.LIDAR_LOW_OBJECT_BAND
       local current_cloud = {}
       local ground_cloud = {}
       local overhead_cloud = {}
@@ -1914,6 +2180,19 @@ local function onUpdate(dt)
             applyLaneCenteringAiState(false, 'sync')
           end
 
+          -- Update Overtake Assist (uses LCAS + ACC data)
+          if lane_centering_assist_on and assist_active and M._overtake_enabled then
+            M._overtakeAssist.update(
+              timers.other_systems * 2,
+              my_veh,
+              veh_props,
+              lane_centering_system,
+              system_params and system_params.overtake_params
+            )
+          elseif M._overtakeAssist.isActive() then
+            M._overtakeAssist.reset()
+          end
+
         phase = 0
       end
 
@@ -2022,7 +2301,7 @@ local function buildCurrentFrame(veh)
   local origin = vec3(pos.x, pos.y, pos.z + 1.8)
   local variant = last_virtual_lidar_variant
   if not variant then
-    if extra_utils.getPart and extra_utils.getPart(AERIAL_LIDAR_PART_NAME) then
+    if extra_utils.getPart and extra_utils.getPart(C.AERIAL_LIDAR_PART_NAME) then
       variant = 'aerial'
     else
       variant = 'ground'
@@ -2032,9 +2311,9 @@ local function buildCurrentFrame(veh)
     local upLen = upVec:length()
     if upLen >= 1e-6 then
       local upNorm = upVec * (1 / upLen)
-      origin = vec3(pos.x, pos.y, pos.z) - upNorm * AERIAL_LIDAR_MOUNT_OFFSET
+      origin = vec3(pos.x, pos.y, pos.z) - upNorm * C.AERIAL_LIDAR_MOUNT_OFFSET
     else
-      origin = vec3(pos.x, pos.y, pos.z - AERIAL_LIDAR_MOUNT_OFFSET)
+      origin = vec3(pos.x, pos.y, pos.z - C.AERIAL_LIDAR_MOUNT_OFFSET)
     end
   end
   return {
@@ -2201,14 +2480,14 @@ local function shouldSkipAerialFrame(frame, curr, ts)
   if not frame or not curr then return false end
 
   if aerial_reference_time and ts then
-    if math.abs(aerial_reference_time - ts) > AERIAL_LIDAR_FRAME_MAX_AGE then
+    if math.abs(aerial_reference_time - ts) > C.AERIAL_LIDAR_FRAME_MAX_AGE then
       return true
     end
   end
 
   if frame.origin and curr.origin then
     local delta = frame.origin - curr.origin
-    if delta:length() > AERIAL_LIDAR_MAX_FRAME_TRANSLATION then
+    if delta:length() > C.AERIAL_LIDAR_MAX_FRAME_TRANSLATION then
       return true
     end
   end
@@ -2220,7 +2499,7 @@ local function shouldSkipAerialFrame(frame, curr, ts)
   end
 
   local tilt = math.max(frameAngle(frame.up, curr.up), frameAngle(frame.dir, curr.dir))
-  if tilt > AERIAL_LIDAR_MAX_FRAME_TILT then
+  if tilt > C.AERIAL_LIDAR_MAX_FRAME_TILT then
     return true
   end
 
@@ -2324,7 +2603,7 @@ local function filterAerialWorldPoints(points, frame)
   if last_virtual_lidar_variant ~= 'aerial' then return points end
   if not points or #points == 0 then return points end
   if not frame or not frame.origin then return points end
-  local bin = AERIAL_LIDAR_GHOST_BIN_SIZE or 0
+  local bin = C.AERIAL_LIDAR_GHOST_BIN_SIZE or 0
   if bin <= 0 then return points end
   local inv = 1 / bin
   local buckets = {}
@@ -2664,6 +2943,7 @@ M.toggleDebugLogging = toggleDebugLogging
 M.toggleFrontSensorLogging = toggleFrontSensorLogging
 M.toggleRearSensorLogging = toggleRearSensorLogging
 M.toggleLidarLogging = toggleLidarLogging
+M.toggleOvertake = toggleOvertake
 M.setVirtualLidarPcdExportEnabled = setVirtualLidarPcdExportEnabled
 M.setVirtualLidarPcdOutputPath = setVirtualLidarPcdOutputPath
 M.setVirtualLidarPcdStreamEnabled = setVirtualLidarPcdStreamEnabled
@@ -2683,5 +2963,15 @@ M._virtual_lidar_point_cloud = function() return virtual_lidar_point_cloud end
 M._virtual_lidar_overhead_point_cloud = function() return virtual_lidar_overhead_point_cloud end
 M._front_lidar_point_cloud = function() return front_lidar_point_cloud end
 M._setFrontLidarThread = function(th) front_lidar_thread = th end
+
+end)
+if not initOk then
+    print('[adas] EXTENSION INIT ERROR: ' .. tostring(initErr))
+end
+end)()
+rawset(_G, 'scripts_driver__assistance__angelo234_extension', M)
+rawset(_G, 'laneCenteringPrevEnableElectrics', nil)
+rawset(_G, 'autopilotPrevEnableElectrics', nil)
+-- End IIFE --
 
 return M

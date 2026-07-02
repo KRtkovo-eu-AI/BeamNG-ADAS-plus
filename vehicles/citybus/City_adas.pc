@@ -31,7 +31,7 @@
     "trajectory_lines_angelo234":"",
     "parking_lines_angelo234":"",
     "hill_start_assist_angelo234":"",
-    "traffic_sign_recognition_angelo234":"",
+    "traffic_sign_recognition_angelo234":"traffic_sign_recognition_angelo234",
 
     "auto_park_assist_angelo234":"",
 

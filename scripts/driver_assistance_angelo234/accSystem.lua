@@ -484,11 +484,16 @@ local function getCurrentTargetSpeed()
   return target_speed, ramped_target_speed, curve_speed_limit
 end
 
+local function getFollowingTime()
+  return following_time
+end
+
 M.onToggled = onToggled
 M.setACCSpeed = setACCSpeed
 M.changeACCSpeed = changeACCSpeed
 M.changeACCFollowingDistance = changeACCFollowingDistance
 M.update = update
 M.getCurrentTargetSpeed = getCurrentTargetSpeed
+M.getFollowingTime = getFollowingTime
 
 return M

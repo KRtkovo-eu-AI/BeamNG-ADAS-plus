@@ -31,7 +31,7 @@
     "gps":"",
     "hubcap_F_18_alt":"",
     "hubcap_R_18_alt":"",
-    "traffic_sign_recognition_angelo234":"",
+    "traffic_sign_recognition_angelo234":"traffic_sign_recognition_angelo234",
 
     "auto_park_assist_angelo234":"",
 

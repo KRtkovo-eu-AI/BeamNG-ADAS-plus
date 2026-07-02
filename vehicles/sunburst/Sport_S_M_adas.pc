@@ -30,7 +30,7 @@
     "backup_cam_angelo234":"backup_cam_angelo234",
     "trajectory_lines_angelo234":"",
     "parking_lines_angelo234":"parking_lines_angelo234",
-    "traffic_sign_recognition_angelo234":"",
+    "traffic_sign_recognition_angelo234":"traffic_sign_recognition_angelo234",
 
     "auto_park_assist_angelo234":"",
 

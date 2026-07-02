@@ -32,8 +32,15 @@ angular.module('beamng.apps')
       };
 
       vm.setProfile = function (name) {
-        bngApi.engineLua('extensions.driver_assistance_angelo234.cycleDrivingProfile()');
-        // We'll get updated on next data push
+        bngApi.engineLua('extensions.driver_assistance_angelo234.setDrivingProfile("' + name + '")');
+      };
+
+      vm.adjustSpeed = function (amt) {
+        bngApi.engineLua('extensions.driver_assistance_angelo234.changeACCSpeed(' + amt + ')');
+      };
+
+      vm.adjustFollowingGap = function (amt) {
+        bngApi.engineLua('extensions.driver_assistance_angelo234.changeACCFollowingDistance(' + amt + ')');
       };
 
       vm.toggle = function (key) {
@@ -116,8 +123,14 @@ angular.module('beamng.apps')
 
       // Listen for extension messages
       var unbind = $scope.$on('messageFromEngine', function (event, data) {
-        if (data && data.source === 'adas_config') {
-          onMessage(data);
+        if (data) {
+          // If the framework wraps it with source field, unwrap
+          if (data.hasOwnProperty('source') && data.hasOwnProperty('data')) {
+            onMessage(data.data);
+          } else {
+            // Direct data object
+            onMessage(data);
+          }
         }
       });
 

@@ -11,7 +11,6 @@
   "description": "Tesla-style Autopilot visualization. Displays lane lines, detected vehicles, traffic signs, and ADAS status overlay.",
   "directive": "autopilotVisionApp",
   "domElement": "<autopilot-vision-app></autopilot-vision-app>",
-  "css": "ui/modules/apps/autopilot_vision/app.css",
   "name": "ADAS+ Autopilot Vision",
   "types": [
     "ui.apps.categories.examples"

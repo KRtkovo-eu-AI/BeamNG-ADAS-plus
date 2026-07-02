@@ -108,7 +108,7 @@
     "etkc_windshield":"etkc_windshield",
     "forward_aeb_angelo234":"forward_aeb_angelo234",
     "gps":"",
-    "traffic_sign_recognition_angelo234":"",
+    "traffic_sign_recognition_angelo234":"traffic_sign_recognition_angelo234",
 
     "auto_park_assist_angelo234":"",
 

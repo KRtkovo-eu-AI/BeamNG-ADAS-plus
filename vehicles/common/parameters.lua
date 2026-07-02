@@ -184,5 +184,22 @@ M.driving_profiles = {
     default = "comfort",
 }
 
+-- Overtake Assist parameters
+M.overtake_params = {
+    enabled = true,
+    min_overtake_speed = 30,       -- km/h minimum to initiate overtake
+    min_speed_diff = 8,            -- km/h speed advantage required
+    max_lead_distance = 80,        -- max lead vehicle distance (meters)
+    min_lead_distance = 5,         -- min lead vehicle distance (meters)
+    signal_duration = 1.5,         -- turn signal before lane change (sec)
+    change_duration = 2.5,         -- lane change duration (sec)
+    overtake_min_duration = 2.0,   -- minimum time in passing lane
+    return_duration = 2.5,         -- return to lane duration (sec)
+    lane_check_radius = 65,        -- adjacent lane scan range ahead (meters)
+    lane_check_behind = -5,        -- adjacent lane scan range behind (meters)
+    safe_gap_ahead = 15,           -- minimum gap ahead in passing lane (meters)
+    abort_cooldown = 8.0,          -- time before retry after abort (sec)
+}
+
 return M
 

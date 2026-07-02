@@ -51,7 +51,12 @@
       <div class="section-title">Adaptive Cruise Control</div>
       <div class="detail-row">
         <span>Set Speed</span>
-        <span>{{ vm.acc_set_speed | number:0 }} km/h</span>
+        <span class="value-with-controls">
+          <button class="ctrl-btn" ng-click="vm.adjustSpeed(-1)">−</button>
+          <span class="ctrl-value">{{ vm.acc_set_speed | number:0 }}</span>
+          <button class="ctrl-btn" ng-click="vm.adjustSpeed(1)">+</button>
+          <span class="ctrl-unit">km/h</span>
+        </span>
       </div>
       <div class="detail-row" ng-if="vm.acc_curve_limit">
         <span>Curve Speed</span>
@@ -59,7 +64,12 @@
       </div>
       <div class="detail-row">
         <span>Following Gap</span>
-        <span>{{ vm.following_time }}s</span>
+        <span class="value-with-controls">
+          <button class="ctrl-btn" ng-click="vm.adjustFollowingGap(-0.5)">−</button>
+          <span class="ctrl-value">{{ vm.following_time | number:1 }}</span>
+          <button class="ctrl-btn" ng-click="vm.adjustFollowingGap(0.5)">+</button>
+          <span class="ctrl-unit">s</span>
+        </span>
       </div>
     </div>
 

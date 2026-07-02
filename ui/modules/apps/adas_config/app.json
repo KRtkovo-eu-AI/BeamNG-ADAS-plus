@@ -11,7 +11,6 @@
   "description": "ADAS+ configuration panel. Toggle systems, view status, and change driving profiles.",
   "directive": "adasConfigApp",
   "domElement": "<adas-config-app></adas-config-app>",
-  "css": "ui/modules/apps/adas_config/app.css",
   "name": "ADAS+ Config",
   "types": [
     "ui.apps.categories.examples"
