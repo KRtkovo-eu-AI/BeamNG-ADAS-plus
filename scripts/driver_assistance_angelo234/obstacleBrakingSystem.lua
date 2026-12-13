@@ -40,10 +40,10 @@ local function frontObstacleDistance(veh, veh_props, aeb_params, speed, front_se
   -- ignore points below groundThreshold or above the vehicle roof to avoid
   -- triggering on walkways or bridges that are safe to pass under
   local groundThreshold = -0.3
-  local top_z = veh_props.bb:getCenter().z + veh_props.bb:getHalfExtents().z
+  local top_z = veh_props.center_pos.z + (veh_props.half_z or veh_props.bb:getHalfExtents().z)
   local roofClearance = top_z - origin.z + 0.25
   local right = dir:cross(up)
-  local half_width = veh_props.bb:getHalfExtents().x + 0.25
+  local half_width = (veh_props.half_x or veh_props.bb:getHalfExtents().x) + 0.25
 
   -- allow some vertical rise before considering slope to handle gentle inclines
   local base_allowance = aeb_params.slope_height_allowance or 0.25

@@ -169,9 +169,11 @@ local function getVehicleAheadInLane(dt, my_veh_props, data_table)
 
   --Analyze the trajectory of other vehicles with my trajectory
   --to see if collision imminent
-  for _, data in pairs(data_table) do
-    --Other vehicle properties
-    local other_veh_props = extra_utils.getVehicleProperties(data.other_veh)
+  local my_half_x = my_veh_props.half_x or my_veh_props.bb:getHalfExtents().x
+  for _, data in ipairs(data_table) do
+    --Other vehicle properties (sensorSystem already resolved them this poll)
+    local other_veh_props = data.other_veh_props or extra_utils.getVehicleProperties(data.other_veh)
+    local other_half_x = other_veh_props.half_x or other_veh_props.bb:getHalfExtents().x
 
     --Vehicle must be facing in same dir as my vehicle
     if math.acos(my_veh_props.dir:dot(other_veh_props.dir)) < math.pi / 2.0 then
@@ -186,8 +188,8 @@ local function getVehicleAheadInLane(dt, my_veh_props, data_table)
         local my_lat_dist_from_wp = data.my_veh_wps_props.lat_dist_from_wp
         local other_lat_dist_from_wp = data.other_veh_wps_props.lat_dist_from_wp
 
-        if my_lat_dist_from_wp - my_veh_props.bb:getHalfExtents().x < other_lat_dist_from_wp + other_veh_props.bb:getHalfExtents().x
-        and my_lat_dist_from_wp + my_veh_props.bb:getHalfExtents().x > other_lat_dist_from_wp - other_veh_props.bb:getHalfExtents().x
+        if my_lat_dist_from_wp - my_half_x < other_lat_dist_from_wp + other_half_x
+        and my_lat_dist_from_wp + my_half_x > other_lat_dist_from_wp - other_half_x
         then
           --This may be the car to adapt to
 
