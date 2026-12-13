@@ -85,6 +85,12 @@ local DOUBLE_CHIME_GAP = 0.15
 local double_chime_pending = 0
 local double_chime_timer = 0
 
+-- Forward declaration: the chime helpers below already read
+-- lane_state.sound_enabled, and lane_state itself is defined further down.
+-- Without this, `lane_state` there resolves to a (nil) global and every
+-- updateDoubleChime() call throws "attempt to index global 'lane_state'".
+local lane_state
+
 local function queueDoubleChime()
   if not lane_state.sound_enabled then return end
   if double_chime_pending <= 0 then
@@ -113,7 +119,7 @@ local function updateDoubleChime(dt)
   end
 end
 
-local lane_state = {
+lane_state = {
   prev_wps = nil,
   desired_offset = nil,
   lane_width = nil,
