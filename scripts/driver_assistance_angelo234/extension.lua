@@ -1321,7 +1321,7 @@ M.getADASStatus = function()
   status.overtake_direction = M._overtakeAssist.getDirection()
 
   -- Road preview waypoints (sampled along the road ahead for curvature rendering)
-  if veh_props then
+  if veh_props and extra_utils.getWaypointStartEndAdvanced and extra_utils.getGraphLinks then
     local preview = {}
     local seg = extra_utils.getWaypointStartEndAdvanced(veh_props, veh_props, veh_props.front_pos, nil)
     if seg and seg.start_wp and seg.end_wp then
