@@ -2,7 +2,7 @@
 
 # Advanced Driver Assistance Systems Plus (ADAS+)
 
-This mod adds advanced driver assistance systems you would typically find in today's modern vehicles. These systems can be added to any vehicle (vanilla and modded) and now include the expanded ADAS+ suite maintained by KRtekTM and angelo234.
+This mod adds advanced driver assistance systems you would typically find in today's modern vehicles. These systems can be added to any vehicle (vanilla and modded) and now include the expanded ADAS+ suite maintained by KRtekTM and angelo234, with contributions by Henner4746.
 
 ADAS+ 2.00 expands the suite with obstacle-collision automatic braking, a 12-phase LiDAR pack with point-cloud export/streaming, lane-centering steering support, and full autopilot on top of the existing assists.
 
