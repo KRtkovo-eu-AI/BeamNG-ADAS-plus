@@ -1,0 +1,10 @@
+{
+    "traffic_sign_recognition_angelo234": {
+        "information":{
+            "authors":"KRtekTM",
+            "name":"Traffic Sign Recognition",
+            "value":200,
+        },
+        "slotType" : "traffic_sign_recognition_angelo234",
+    },
+}

@@ -1,0 +1,113 @@
+.autopilot-vision {
+  position: relative;
+  background: #111 !important;
+  overflow: hidden;
+}
+
+.autopilot-vision canvas {
+  display: block;
+}
+
+/* HUD Overlay - positioned over the canvas */
+.hud-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
+  font-family: 'Arial', sans-serif;
+}
+
+.hud-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  padding: 10px 15px;
+}
+
+.hud-speed-value {
+  font-size: 48px;
+  font-weight: bold;
+  color: #fff;
+  text-shadow: 0 0 15px rgba(0,0,0,0.9);
+}
+
+.hud-autopilot {
+  padding: 6px 14px;
+  border-radius: 20px;
+  font-size: 14px;
+  font-weight: bold;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  background: rgba(50, 50, 50, 0.7);
+  color: #888;
+  border: 1px solid #555;
+  transition: all 0.3s ease;
+}
+
+.hud-autopilot.active {
+  background: rgba(0, 100, 50, 0.6);
+  color: #4caf50;
+  border-color: #4caf50;
+  box-shadow: 0 0 20px rgba(76, 175, 80, 0.3);
+}
+
+.hud-autopilot.standby {
+  background: rgba(0, 80, 120, 0.5);
+  color: #42a5f5;
+  border-color: #42a5f5;
+}
+
+.hud-bottom {
+  position: absolute;
+  bottom: 10px;
+  left: 15px;
+  right: 15px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.hud-driving-profile {
+  font-size: 12px;
+  color: #888;
+  letter-spacing: 2px;
+}
+
+.hud-speed-limit {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hud-sl-value {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  font-size: 18px;
+  font-weight: bold;
+  color: #fff;
+}
+
+.hud-acc-info {
+  position: absolute;
+  top: 10px;
+  right: 15px;
+  text-align: right;
+}
+
+.hud-acc-set {
+  font-size: 22px;
+  font-weight: bold;
+  color: rgba(60, 180, 255, 0.9);
+}
+
+.hud-acc-follow {
+  font-size: 11px;
+  color: #999;
+}

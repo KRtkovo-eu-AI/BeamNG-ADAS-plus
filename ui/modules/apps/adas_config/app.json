@@ -1,0 +1,19 @@
+{
+  "author": "KRtekTM",
+  "css": {
+    "height": "500px",
+    "left": "100px",
+    "min-height": "300px",
+    "min-width": "280px",
+    "top": "100px",
+    "width": "320px"
+  },
+  "description": "ADAS+ configuration panel. Toggle systems, view status, and change driving profiles.",
+  "directive": "adasConfigApp",
+  "domElement": "<adas-config-app></adas-config-app>",
+  "name": "ADAS+ Config",
+  "types": [
+    "ui.apps.categories.examples"
+  ],
+  "version": "1.0.0"
+}

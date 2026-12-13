@@ -15,6 +15,7 @@
 		["acc_angelo234",    						"acc_angelo234",							"Adaptive Cruise Control"],
 		["hill_start_assist_angelo234",    			"hill_start_assist_angelo234",				"Hill Start Assist"],
 		["auto_headlight_angelo234",    			"auto_headlight_angelo234",					"Auto Headlight Dimming"],
+		["traffic_sign_recognition_angelo234",		"traffic_sign_recognition_angelo234",		"Traffic Sign Recognition"],
 	],
 },
 

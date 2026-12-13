@@ -1,0 +1,10 @@
+{
+    "auto_park_assist_angelo234": {
+        "information":{
+            "authors":"KRtekTM",
+            "name":"Auto Park Assist",
+            "value":400,
+        },
+        "slotType" : "auto_park_assist_angelo234",
+    },
+}

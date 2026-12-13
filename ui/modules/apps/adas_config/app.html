@@ -1,0 +1,100 @@
+<div class="bngApp adas-config" layout="column">
+  <div class="config-header">
+    <span class="config-title">ADAS+ Control</span>
+    <span class="config-subtitle">Driver Assistance Systems</span>
+  </div>
+
+  <div class="config-scroll">
+    <!-- Speed & Status Section -->
+    <div class="status-section">
+      <div class="speed-display">
+        <span class="speed-value">{{ vm.speed | number:0 }}</span>
+        <span class="speed-unit">km/h</span>
+      </div>
+      <div class="speed-limit" ng-if="vm.speed_limit">
+        <span class="sl-label">LIMIT</span>
+        <span class="sl-value">{{ vm.speed_limit }}</span>
+        <span class="sl-unit">km/h</span>
+      </div>
+    </div>
+
+    <!-- Driving Profile Selector -->
+    <div class="section">
+      <div class="section-title">Driving Profile</div>
+      <div class="profile-grid">
+        <button ng-repeat="p in vm.profiles"
+                class="profile-btn"
+                ng-class="{ active: vm.driving_profile_name === p }"
+                ng-click="vm.setProfile(p)">
+          <span class="profile-icon" ng-class="'icon-' + p"></span>
+          <span class="profile-label">{{ vm.getProfileLabel(p) }}</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- ADAS Toggles -->
+    <div class="section">
+      <div class="section-title">Systems</div>
+
+      <div class="toggle-row" ng-repeat="sys in vm.systems" ng-if="sys.installed">
+        <span class="toggle-label">{{ sys.label }}</span>
+        <div class="toggle-switch"
+             ng-class="{ active: sys.active }"
+             ng-click="vm.toggle(sys.key)">
+          <div class="toggle-knob"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ACC Details -->
+    <div class="section" ng-if="vm.acc_active">
+      <div class="section-title">Adaptive Cruise Control</div>
+      <div class="detail-row">
+        <span>Set Speed</span>
+        <span class="value-with-controls">
+          <button class="ctrl-btn" ng-click="vm.adjustSpeed(-1)">−</button>
+          <span class="ctrl-value">{{ vm.acc_set_speed | number:0 }}</span>
+          <button class="ctrl-btn" ng-click="vm.adjustSpeed(1)">+</button>
+          <span class="ctrl-unit">km/h</span>
+        </span>
+      </div>
+      <div class="detail-row" ng-if="vm.acc_curve_limit">
+        <span>Curve Speed</span>
+        <span>{{ vm.acc_curve_limit | number:0 }} km/h</span>
+      </div>
+      <div class="detail-row">
+        <span>Following Gap</span>
+        <span class="value-with-controls">
+          <button class="ctrl-btn" ng-click="vm.adjustFollowingGap(-0.5)">−</button>
+          <span class="ctrl-value">{{ vm.following_time | number:1 }}</span>
+          <button class="ctrl-btn" ng-click="vm.adjustFollowingGap(0.5)">+</button>
+          <span class="ctrl-unit">s</span>
+        </span>
+      </div>
+    </div>
+
+    <!-- Lane Centering Details -->
+    <div class="section" ng-if="vm.lane_centering_active">
+      <div class="section-title">Lane Centering</div>
+      <div class="detail-row">
+        <span>Lane Offset</span>
+        <span>{{ vm.lane_offset | number:2 }}m</span>
+      </div>
+      <div class="detail-row">
+        <span>On Road</span>
+        <span ng-class="{ 'status-ok': vm.on_road, 'status-warn': !vm.on_road }">
+          {{ vm.on_road ? 'Yes' : 'No' }}
+        </span>
+      </div>
+    </div>
+
+    <!-- Auto Park Status -->
+    <div class="section" ng-if="vm.auto_park_active">
+      <div class="section-title">Auto Park Assist</div>
+      <div class="detail-row">
+        <span>Status</span>
+        <span>{{ vm.auto_park_status }}</span>
+      </div>
+    </div>
+  </div>
+</div>

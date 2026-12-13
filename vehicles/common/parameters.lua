@@ -129,5 +129,77 @@ M.lane_centering_params = {
     signal_suppression_cooldown = 0.35,
 }
 
+-- Traffic Sign Recognition (TSR) parameters
+M.tsr_params = {
+    enabled = true,
+    update_interval = 1.0,
+    warning_enabled = true,
+    speed_override_priority = false,  -- if true, TSR speed limit overrides ACC set speed
+    overspeed_warning_threshold = 5.0,  -- m/s over limit before warning
+}
+
+-- Auto Park Assist parameters
+M.auto_park_params = {
+    enabled = true,
+    scan_speed = 2.78,           -- 10 km/h
+    min_parallel_space = 6.0,    -- minimum length for parallel spot
+    min_perpendicular_space = 2.8, -- minimum width for perpendicular spot
+    max_park_distance = 30,      -- meters to look ahead
+    park_speed = 1.39,           -- 5 km/h
+    steer_kp = 0.08,
+    steer_ki = 0.0,
+    steer_kd = 0.15,
+    throttle_park = 0.15,
+    brake_stop = 0.3,
+    override_threshold = 0.4,    -- driver steering override threshold
+}
+
+-- Evasive Steering Assist parameters
+M.evasive_steering_params = {
+    enabled = true,
+    steer_magnitude = 0.35,
+    ramp_time = 0.15,
+    hold_time = 1.0,
+    recovery_time = 0.5,
+    min_speed = 4.17,            -- 15 km/h
+    max_speed = 27.8,            -- 100 km/h
+    activation_distance = 8.0,   -- obstacle distance to trigger
+    lateral_clearance = 2.0,     -- meters needed on escape side
+    side_scan_distance = 15,     -- meters to check side clearance
+}
+
+-- Predictive ACC / Curve Speed Adaptation parameters
+M.predictive_acc_params = {
+    enabled = true,
+    lookahead_time = 2.0,
+    speed_factor = 0.6,
+    yaw_rate_threshold = 0.15,
+    speed_reduction_kp = 0.5,
+    exit_ramp = 0.3,
+}
+
+-- Driving Profile definitions (meta-params for UI)
+M.driving_profiles = {
+    available = { "comfort", "sport", "eco", "custom" },
+    default = "comfort",
+}
+
+-- Overtake Assist parameters
+M.overtake_params = {
+    enabled = true,
+    min_overtake_speed = 30,       -- km/h minimum to initiate overtake
+    min_speed_diff = 8,            -- km/h speed advantage required
+    max_lead_distance = 80,        -- max lead vehicle distance (meters)
+    min_lead_distance = 5,         -- min lead vehicle distance (meters)
+    signal_duration = 1.5,         -- turn signal before lane change (sec)
+    change_duration = 2.5,         -- lane change duration (sec)
+    overtake_min_duration = 2.0,   -- minimum time in passing lane
+    return_duration = 2.5,         -- return to lane duration (sec)
+    lane_check_radius = 65,        -- adjacent lane scan range ahead (meters)
+    lane_check_behind = -5,        -- adjacent lane scan range behind (meters)
+    safe_gap_ahead = 15,           -- minimum gap ahead in passing lane (meters)
+    abort_cooldown = 8.0,          -- time before retry after abort (sec)
+}
+
 return M
 

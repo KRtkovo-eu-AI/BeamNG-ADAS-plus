@@ -1,9 +1,9 @@
 # Advanced Driver Assistance Systems Plus (ADAS+) for BeamNG
 
-**Version:** 2.01 
+**Version:** 2.02 
 **Author:** KRtekTM, angelo234  
 **First Release:** March 31, 2021  
-**Last Update:** September 25, 2025  
+**Last Update:** July 1, 2026  
 
 ---
 

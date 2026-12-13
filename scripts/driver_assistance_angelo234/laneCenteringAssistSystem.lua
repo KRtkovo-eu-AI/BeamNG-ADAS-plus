@@ -3147,4 +3147,25 @@ M.updateAiRouteData = updateAiRouteData
 M.isVehicleOnRoad = isVehicleOnRoad
 M.getRoadDistance = getRoadDistance
 
+-- Overtake support: allow external control of desired lane offset
+M.setDesiredOffset = function(offset)
+  if offset == nil then
+    lane_state.desired_offset = nil
+  else
+    lane_state.desired_offset = offset
+  end
+end
+
+M.getDesiredOffset = function()
+  return lane_state.desired_offset
+end
+
+M.getLaneOffsets = function()
+  return lane_state.lane_offsets
+end
+
+M.getRoadEdges = function()
+  return lane_state.road_edges
+end
+
 return M
