@@ -80,7 +80,9 @@ local function findLeadVehicle(veh_props)
   local closest_dist = MAX_LEAD_DIST
   local closest_id = nil
   local closest_speed = nil
-  
+  -- Own half width does not change between candidates (was re-fetched per vehicle).
+  local half_width = veh_props.half_x or (veh_props.bb and veh_props.bb:getHalfExtents().x) or 1.0
+
   for i = 0, be:getObjectCount() - 1 do
     local other = be:getObject(i)
     if other and other:getID() ~= veh_props.id and other:getJBeamFilename() ~= "unicycle" then
@@ -89,7 +91,6 @@ local function findLeadVehicle(veh_props)
         local rel = other_props.center_pos - veh_props.center_pos
         local local_y = rel:dot(veh_props.dir)
         local local_x = abs(rel:dot(veh_props.dir_right))
-        local half_width = veh_props.bb and veh_props.bb:getHalfExtents().x or 1.0
         
         -- Must be ahead, roughly in same lane, facing same direction
         if local_y > MIN_LEAD_DIST and local_y < MAX_LEAD_DIST 

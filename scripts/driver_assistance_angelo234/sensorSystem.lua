@@ -44,28 +44,32 @@ end
 local function getNearbyVehicles(dt, my_veh_props, max_dist, in_front)
 
   local other_vehs = {}
+  local my_speed_dt = (my_veh_props.speed or 0) * dt
 
-  for i = 0, be:getObjectCount() - 1 do
-    local other_veh = be:getObject(i)
-
+  -- Scalar distances/dots: the vec3 forms allocated 3 vec3s per vehicle
+  -- per poll, most of them for vehicles filtered out below anyway.
+  local function processVehicle(other_veh)
     if other_veh:getJBeamFilename() ~= "unicycle" then
       local other_veh_props = extra_utils.getVehicleProperties(other_veh)
 
       if other_veh_props.id ~= my_veh_props.id and not extra_utils.isVehicleGhost(other_veh, other_veh_props) then
-        --Get aproximate distance first between vehicles and return if less than max dist
-        local other_bb = other_veh_props.bb
+        local ocx, ocy, ocz = other_veh_props.center_pos.x, other_veh_props.center_pos.y, other_veh_props.center_pos.z
 
-        local front_dist = (my_veh_props.front_pos - other_veh_props.center_pos):length()
-        local rear_dist = (my_veh_props.rear_pos - other_veh_props.center_pos):length()
-        local rel_dir = other_veh_props.center_pos - my_veh_props.center_pos
-        local in_front_vehicle = rel_dir:dot(my_veh_props.dir) > 0
+        local fdx, fdy, fdz = ocx - my_veh_props.front_pos.x, ocy - my_veh_props.front_pos.y, ocz - my_veh_props.front_pos.z
+        local front_dist = sqrt(fdx * fdx + fdy * fdy + fdz * fdz)
+        local rdx, rdy, rdz = ocx - my_veh_props.rear_pos.x, ocy - my_veh_props.rear_pos.y, ocz - my_veh_props.rear_pos.z
+        local rear_dist = sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
+        local in_front_vehicle = ((ocx - my_veh_props.center_pos.x) * my_veh_props.dir.x
+          + (ocy - my_veh_props.center_pos.y) * my_veh_props.dir.y
+          + (ocz - my_veh_props.center_pos.z) * my_veh_props.dir.z) > 0
 
         if front_dist < max_dist and in_front_vehicle and in_front then
-          local ray_cast_dist = castRayStatic(my_veh_props.front_pos, (other_veh_props.center_pos - my_veh_props.front_pos):normalized(), max_dist)
+          local finv = front_dist > 1e-9 and 1 / front_dist or 0
+          local ray_cast_dist = castRayStatic(my_veh_props.front_pos, vec3(fdx * finv, fdy * finv, fdz * finv), max_dist)
 
           --Freepath to vehicle?
           if ray_cast_dist > front_dist then
-            local cir_dist = extra_utils.getCircularDistance(my_veh_props, other_veh_props) - (my_veh_props.velocity * dt):length()
+            local cir_dist = extra_utils.getCircularDistance(my_veh_props, other_veh_props) - my_speed_dt
 
             local other_veh_data =
             {
@@ -80,11 +84,12 @@ local function getNearbyVehicles(dt, my_veh_props, max_dist, in_front)
 
           --If front distance is larger than rear distance, then vehicle is in rear
         elseif rear_dist < max_dist and not in_front_vehicle and not in_front then
-          local ray_cast_dist = castRayStatic(my_veh_props.rear_pos, (other_veh_props.center_pos - my_veh_props.rear_pos):normalized(), max_dist)
+          local rinv = rear_dist > 1e-9 and 1 / rear_dist or 0
+          local ray_cast_dist = castRayStatic(my_veh_props.rear_pos, vec3(rdx * rinv, rdy * rinv, rdz * rinv), max_dist)
 
           --Freepath to vehicle?
           if ray_cast_dist > rear_dist then
-            local dist = extra_utils.getStraightDistance(my_veh_props, other_veh_props, false, true) - (my_veh_props.velocity * dt):length()
+            local dist = extra_utils.getStraightDistance(my_veh_props, other_veh_props, false, true) - my_speed_dt
 
             local other_veh_data =
             {
@@ -98,6 +103,18 @@ local function getNearbyVehicles(dt, my_veh_props, max_dist, in_front)
           end
         end
       end
+    end
+  end
+
+  -- vehiclesIterator() is the zero-GC GELUA way to walk vehicles (see the
+  -- BeamNG performance docs); be:getObject(i) allocates a wrapper per call.
+  if type(vehiclesIterator) == "function" then
+    for other_veh in vehiclesIterator() do
+      processVehicle(other_veh)
+    end
+  else
+    for i = 0, be:getObjectCount() - 1 do
+      processVehicle(be:getObject(i))
     end
   end
   return other_vehs
@@ -117,7 +134,7 @@ local function getNearbyVehiclesOnSameRoad(dt, my_veh_props, max_dist, other_veh
     return {}, nil
   end
 
-  for _, other_veh_data in pairs(other_vehs_data) do
+  for _, other_veh_data in ipairs(other_vehs_data) do
     local other_veh_props = other_veh_data.other_veh_props
     local speed_rel = my_veh_props.speed - other_veh_props.speed
 
@@ -255,7 +272,7 @@ end
 local function pollFrontStaticSensors(dt, veh_props, system_params, aeb_params)
   --p:start()
 
-  local car_half_width = veh_props.bb:getHalfExtents().x * 0.75
+  local car_half_width = (veh_props.half_x or veh_props.bb:getHalfExtents().x) * 0.75
 
   setFrontSensorID(aeb_params)
 
@@ -295,7 +312,7 @@ end
 
 local function pollRearStaticSensors(dt, veh_props, rev_aeb_params)
   local parking_sensor_height = rev_aeb_params.parking_sensor_rel_height
-  local car_half_width = veh_props.bb:getHalfExtents().x * 0.75
+  local car_half_width = (veh_props.half_x or veh_props.bb:getHalfExtents().x) * 0.75
 
   setRearSensorID(rev_aeb_params)
 
@@ -346,15 +363,27 @@ local function pollFrontSensors(dt, veh_props, system_params, aeb_params)
 
   last_vehs_in_same_road_in_front_table = other_vehs_same_road_data
   
-  if other_vehs_data and #other_vehs_data > 0 then
-    for _, data in pairs(other_vehs_data) do
-      local veh = data.other_veh
-      local id = veh.getJBeamFilename and veh:getJBeamFilename() or tostring(veh:getID())
-      local veh_type = isPlayerVehicle(veh) and 'player vehicle' or 'traffic vehicle'
-      logger.log('I', 'front_sensor', string.format('Front sensor detected %s %s at %.1f', veh_type, id, data.shortest_dist))
+  -- string.format and the player-vehicle scan only run when this sensor's
+  -- logging is actually on (logger.log checks after its arguments are built).
+  if logger.isEnabled() and logger.isSensorEnabled('front_sensor') then
+    if other_vehs_data and #other_vehs_data > 0 then
+      local player_ids = {}
+      local pi = 0
+      while true do
+        local playerVeh = be:getPlayerVehicle(pi)
+        if playerVeh == nil then break end
+        player_ids[playerVeh:getID()] = true
+        pi = pi + 1
+      end
+      for _, data in ipairs(other_vehs_data) do
+        local veh = data.other_veh
+        local id = veh.getJBeamFilename and veh:getJBeamFilename() or tostring(veh:getID())
+        local veh_type = player_ids[veh:getID()] and 'player vehicle' or 'traffic vehicle'
+        logger.log('I', 'front_sensor', string.format('Front sensor detected %s %s at %.1f', veh_type, id, data.shortest_dist))
+      end
+    elseif front_static_min_dist < 9999 then
+      logger.log('I', 'front_sensor', string.format('Front sensor detected obstacle at %.1f', front_static_min_dist))
     end
-  elseif front_static_min_dist < 9999 then
-    logger.log('I', 'front_sensor', string.format('Front sensor detected obstacle at %.1f', front_static_min_dist))
   end
 
   --p:finish(true)
@@ -366,7 +395,7 @@ local function getClosestVehicle(other_vehs_data)
   local distance = 9999
   local other_veh = nil
 
-  for _, other_veh_data in pairs(other_vehs_data) do
+  for _, other_veh_data in ipairs(other_vehs_data) do
     local veh = other_veh_data.other_veh
     local this_distance = other_veh_data.distance
 
@@ -417,15 +446,25 @@ local function pollRearSensors(dt, veh_props, system_params, rev_aeb_params)
 
   local data = processRearSensorData(rear_static_min_dist, other_vehs_data, rev_aeb_params)
 
-  if other_vehs_data and #other_vehs_data > 0 then
-    for _, d in pairs(other_vehs_data) do
-      local veh = d.other_veh
-      local id = veh.getJBeamFilename and veh:getJBeamFilename() or tostring(veh:getID())
-      local veh_type = isPlayerVehicle(veh) and 'player vehicle' or 'traffic vehicle'
-      logger.log('I', 'rear_sensor', string.format('Rear sensor detected %s %s at %.1f', veh_type, id, d.shortest_dist))
+  if logger.isEnabled() and logger.isSensorEnabled('rear_sensor') then
+    if other_vehs_data and #other_vehs_data > 0 then
+      local player_ids = {}
+      local pi = 0
+      while true do
+        local playerVeh = be:getPlayerVehicle(pi)
+        if playerVeh == nil then break end
+        player_ids[playerVeh:getID()] = true
+        pi = pi + 1
+      end
+      for _, d in ipairs(other_vehs_data) do
+        local veh = d.other_veh
+        local id = veh.getJBeamFilename and veh:getJBeamFilename() or tostring(veh:getID())
+        local veh_type = player_ids[veh:getID()] and 'player vehicle' or 'traffic vehicle'
+        logger.log('I', 'rear_sensor', string.format('Rear sensor detected %s %s at %.1f', veh_type, id, d.shortest_dist))
+      end
+    elseif rear_static_min_dist < 9999 then
+      logger.log('I', 'rear_sensor', string.format('Rear sensor detected obstacle at %.1f', rear_static_min_dist))
     end
-  elseif rear_static_min_dist < 9999 then
-    logger.log('I', 'rear_sensor', string.format('Rear sensor detected obstacle at %.1f', rear_static_min_dist))
   end
 
   return data

@@ -132,6 +132,7 @@ local timers = {
   virtual_lidar = 0,
   tsr_system = 0,
   ui_data = 0,
+  ve_fetch = 0,
 }
 local VIRTUAL_LIDAR_PHASES = 8
 local FRONT_LIDAR_PHASES = 4
@@ -1488,77 +1489,85 @@ local function onCameraModeChanged(new_camera_mode)
   end
 end
 
-local function getAllVehiclesPropertiesFromVELua(my_veh)
-  if not my_veh then return false end
-
-  --Get properties of my vehicle
-  local throttle_cmd =
-    "if input.throttle ~= nil then obj:queueGameEngineLua('input_throttle_angelo234 = ' .. input.throttle ) end"
-  my_veh:queueLuaCommand(throttle_cmd)
-  local brake_cmd =
-    "if input.brake ~= nil then obj:queueGameEngineLua('input_brake_angelo234 = ' .. input.brake ) end"
-  my_veh:queueLuaCommand(brake_cmd)
-  local clutch_cmd =
-    "if input.clutch ~= nil then obj:queueGameEngineLua('input_clutch_angelo234 = ' .. input.clutch ) end"
-  my_veh:queueLuaCommand(clutch_cmd)
-  local parking_cmd =
-    "if input.parkingbrake ~= nil then obj:queueGameEngineLua('input_parkingbrake_angelo234 = ' .. " ..
-    "input.parkingbrake ) end"
-  my_veh:queueLuaCommand(parking_cmd)
-  local steering_cmd = [[
+-- One combined Vehicle-Lua command (was eight queueLuaCommand calls, each
+-- parsed separately in VLUA, every graphics frame). It builds a single
+-- GameEngine-Lua chunk and ships it with one queueGameEngineLua call.
+-- Only the electrics keys actually read in GELUA are sent (was the entire
+-- electrics.values table, ~100 keys, JSON-encoded every frame), and of the
+-- gearbox serialize table only previousGearboxBehavior, the sole field read.
+-- (Stored on `timers`: this chunk is at LuaJIT's 200-local limit, so no new
+-- local may be added here.)
+timers.ve_fetch_command = [==[
+  local _p = {}
+  if input.throttle ~= nil then _p[#_p + 1] = 'input_throttle_angelo234 = ' .. input.throttle end
+  if input.brake ~= nil then _p[#_p + 1] = 'input_brake_angelo234 = ' .. input.brake end
+  if input.clutch ~= nil then _p[#_p + 1] = 'input_clutch_angelo234 = ' .. input.clutch end
+  if input.parkingbrake ~= nil then _p[#_p + 1] = 'input_parkingbrake_angelo234 = ' .. input.parkingbrake end
+  do
     local driver = 0
     if input.lastInputs and input.lastInputs["local"] and input.lastInputs["local"].steering ~= nil then
       driver = input.lastInputs["local"].steering
     end
-
-    if type(driver) ~= 'number' then
-      driver = tonumber(driver) or 0
-    end
-    obj:queueGameEngineLua(string.format("input_steering_driver_angelo234 = %.6f", driver or 0))
+    if type(driver) ~= 'number' then driver = tonumber(driver) or 0 end
+    _p[#_p + 1] = string.format("input_steering_driver_angelo234 = %.6f", driver or 0)
 
     local assist = 0
     if input.lastInputs and input.lastInputs.lane_centering and input.lastInputs.lane_centering.steering ~= nil then
       assist = input.lastInputs.lane_centering.steering
     end
-    if type(assist) ~= 'number' then
-      assist = tonumber(assist) or 0
-    end
-    obj:queueGameEngineLua(string.format("input_steering_assist_angelo234 = %.6f", assist or 0))
+    if type(assist) ~= 'number' then assist = tonumber(assist) or 0 end
+    _p[#_p + 1] = string.format("input_steering_assist_angelo234 = %.6f", assist or 0)
 
+    local combined = 0
     if input.steering ~= nil then
-      local combined = input.steering
-      if type(combined) ~= 'number' then
-        combined = tonumber(combined) or 0
-      end
-      obj:queueGameEngineLua(string.format("input_steering_angelo234 = %.6f", combined))
-    else
-      obj:queueGameEngineLua("input_steering_angelo234 = 0")
+      combined = input.steering
+      if type(combined) ~= 'number' then combined = tonumber(combined) or 0 end
     end
-  ]]
-  my_veh:queueLuaCommand(steering_cmd)
+    _p[#_p + 1] = string.format("input_steering_angelo234 = %.6f", combined)
+  end
+  local _ev = electrics.values
+  _p[#_p + 1] = "electrics_values_angelo234 = ('" .. jsonEncode({
+    gear = _ev.gear, reverse = _ev.reverse, dseColor = _ev.dseColor,
+    steering_input = _ev.steering_input, lights_state = _ev.lights_state,
+    lights = _ev.lights, turnsignal = _ev.turnsignal,
+    signal_left_input = _ev.signal_left_input, signal_L = _ev.signal_L,
+    signal_right_input = _ev.signal_right_input, signal_R = _ev.signal_R,
+    hazard = _ev.hazard, signal_warn = _ev.signal_warn}) .. "')"
+  _p[#_p + 1] = 'angular_speed_angelo234 = ' .. obj:getYawAngularVelocity()
+  _p[#_p + 1] = 'rotation_angelo234 = ' .. vec3(obj:getRollPitchYaw()):__tostring()
+  if controller.mainController.onSerialize ~= nil then
+    local _gb = controller.mainController.onSerialize()
+    _p[#_p + 1] = "gearbox_mode_angelo234 = ('" .. jsonEncode({previousGearboxBehavior = _gb and _gb.previousGearboxBehavior}) .. "')"
+  end
+  obj:queueGameEngineLua(table.concat(_p, ';'))
+]==]
 
-  local electrics_cmd =
-    'obj:queueGameEngineLua("electrics_values_angelo234 = (\'" .. jsonEncode(electrics.values) .. "\')")'
-  my_veh:queueLuaCommand(electrics_cmd)
-  local ang_cmd =
-    "obj:queueGameEngineLua('angular_speed_angelo234 = ' .. obj:getYawAngularVelocity() )"
-  my_veh:queueLuaCommand(ang_cmd)
-  local rot_cmd =
-    "obj:queueGameEngineLua('rotation_angelo234 = ' .. vec3(obj:getRollPitchYaw()):__tostring() )"
-  my_veh:queueLuaCommand(rot_cmd)
+local function getAllVehiclesPropertiesFromVELua(my_veh, dt)
+  if not my_veh then return false end
 
-  --Gets whether gearbox is in arcade or realistic mode
-  local gear_cmd =
-    'if controller.mainController.onSerialize ~= nil then obj:queueGameEngineLua("gearbox_mode_angelo234 = (\'" .. ' ..
-    'jsonEncode(controller.mainController.onSerialize()) .. "\')") end'
-  my_veh:queueLuaCommand(gear_cmd)
+  -- The consumers of this data run at 60 Hz (onUpdate's 120 Hz timer
+  -- alternates poll/update phases), so fetching on every graphics frame
+  -- only multiplied VM traffic at high FPS. Between fetches the previously
+  -- decoded tables are reused as-is.
+  local VE_FETCH_INTERVAL = 1.0 / 60.0
+  timers.ve_fetch = timers.ve_fetch + (dt or 0)
+  if type(electrics_values_angelo234) == "table" and timers.ve_fetch < VE_FETCH_INTERVAL then
+    return true
+  end
+  timers.ve_fetch = 0
+
+  my_veh:queueLuaCommand(timers.ve_fetch_command)
+
+  -- A fresh reply is still in flight in Vehicle Lua: last decoded data wins.
+  if type(electrics_values_angelo234) == "table" then
+    return true
+  end
 
   if electrics_values_angelo234 == nil then
     return false
   end
 
-  return electrics_values_angelo234 ~= nil
-    and #electrics_values_angelo234 ~= 0
+  return #electrics_values_angelo234 ~= 0
     and angular_speed_angelo234 ~= nil
     and input_throttle_angelo234 ~= nil
     and input_brake_angelo234 ~= nil
@@ -1572,9 +1581,14 @@ end
 M._yawSmooth = newExponentialSmoothing(10) --exponential smoothing for yaw rate
 
 local function processVELuaData()
-  --Decode json results
-  electrics_values_angelo234 = jsonDecode(electrics_values_angelo234)
-  gearbox_mode_angelo234 = jsonDecode(gearbox_mode_angelo234)
+  --Decode only freshly arrived JSON strings. Between fetches these globals
+  --hold the decoded tables, and re-decoding them every frame was pure waste.
+  if type(electrics_values_angelo234) == "string" then
+    electrics_values_angelo234 = jsonDecode(electrics_values_angelo234)
+  end
+  if type(gearbox_mode_angelo234) == "string" then
+    gearbox_mode_angelo234 = jsonDecode(gearbox_mode_angelo234)
+  end
 
   --Smoothes angular velocity
   angular_speed_angelo234 = M._yawSmooth:get(angular_speed_angelo234)
@@ -2100,7 +2114,7 @@ local function onUpdate(dt)
   local my_veh = be:getPlayerVehicle(0)
   if my_veh == nil then return end
 
-  local ready = getAllVehiclesPropertiesFromVELua(my_veh)
+  local ready = getAllVehiclesPropertiesFromVELua(my_veh, dt)
   --If Vehicle Lua data is nil then return
   if not ready then return end
 
@@ -2807,8 +2821,10 @@ local function getPlayerVehicleBounds(veh)
   if not veh then return nil end
   local props = extra_utils.getVehicleProperties(veh)
   if not props or not props.bb then return nil end
-  local half = props.bb:getHalfExtents()
-  return {width = half.x * 2, length = half.y * 2, height = half.z * 2}
+  local hx = props.half_x or props.bb:getHalfExtents().x
+  local hy = props.half_y or props.bb:getHalfExtents().y
+  local hz = props.half_z or props.bb:getHalfExtents().z
+  return {width = hx * 2, length = hy * 2, height = hz * 2}
 end
 
 local function getVirtualLidarData()

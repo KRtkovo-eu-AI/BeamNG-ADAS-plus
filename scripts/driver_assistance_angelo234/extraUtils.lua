@@ -65,20 +65,38 @@ local function getTrafficSide()
   return nil
 end
 
+-- getPlayerVehicleData() is fetched once per frame and reused between the ~40
+-- getPart() checks per frame (every system gates on it). beginFrame() invalidates.
+local part_cache = { data = nil, valid = false, active = false }
+
 local function getPart(partName)
-  local vehData = core_vehicle_manager.getPlayerVehicleData()
+  local vehData
+  if part_cache.active and part_cache.valid then
+    vehData = part_cache.data
+  else
+    vehData = core_vehicle_manager.getPlayerVehicleData()
+    if part_cache.active then
+      part_cache.data = vehData
+      part_cache.valid = true
+    end
+  end
   if not vehData then return nil end
   return vehData.vdata.activePartsData[partName]
 end
 
 local vehs_props_reusing = {}
 local motion_state = {}
+-- Per-frame ghost verdicts: isVehicleGhost() probes ~13 candidate methods via
+-- pcall per call, and it runs per vehicle per system per frame.
+local ghost_cache = {}
 local current_time = 0
 local frame_counter = 0
 local MIN_TIME_DELTA = 1e-6
 
 local function beginFrame(dt)
   frame_counter = frame_counter + 1
+  part_cache.active = true
+  part_cache.valid = false
   if type(dt) ~= 'number' or dt ~= dt then
     dt = 0
   end
@@ -131,6 +149,8 @@ end
 
 local function resetAllMotionStates()
   motion_state = {}
+  vehs_props_reusing = {}
+  ghost_cache = {}
   current_time = 0
   frame_counter = 0
 end
@@ -266,7 +286,7 @@ local function vehicleDataMarksGhost(data)
   return false
 end
 
-local function isVehicleGhost(veh, props)
+local function isVehicleGhostUncached(veh, props)
   if not veh then return true end
 
   if hasGhostTrait(veh) or hasGhostTrait(veh.obj) then
@@ -282,8 +302,14 @@ local function isVehicleGhost(veh, props)
   end
 
   if props and props.bb then
-    local half_extents = props.bb:getHalfExtents()
-    if half_extents and half_extents.x == 0 and half_extents.y == 0 and half_extents.z == 0 then
+    -- half extents are cached on props by getVehicleProperties (one C++ call);
+    -- fall back to a single fetch for foreign props tables.
+    local hx, hy, hz = props.half_x, props.half_y, props.half_z
+    if hx == nil then
+      local half_extents = props.bb:getHalfExtents()
+      hx, hy, hz = half_extents.x, half_extents.y, half_extents.z
+    end
+    if hx == 0 and hy == 0 and hz == 0 then
       return true
     end
   end
@@ -291,38 +317,74 @@ local function isVehicleGhost(veh, props)
   return false
 end
 
+local function isVehicleGhost(veh, props)
+  if not veh then return true end
+  local id = (props and props.id) or (veh.getID and veh:getID())
+  if id ~= nil and frame_counter ~= 0 then
+    local cached = ghost_cache[id]
+    if cached and cached.f == frame_counter then return cached.r end
+    local result = isVehicleGhostUncached(veh, props)
+    ghost_cache[id] = { f = frame_counter, r = result }
+    return result
+  end
+  return isVehicleGhostUncached(veh, props)
+end
+
 local function getVehicleProperties(veh)
-  if not vehs_props_reusing[veh:getID()] then
-    vehs_props_reusing[veh:getID()] = {
+  local id = veh:getID()
+  local props = vehs_props_reusing[id]
+  if not props then
+    props = {
       name = nil,
       id = nil,
       dir = vec3(),
       dir_up = vec3(),
-      dir_right = nil,
+      dir_right = vec3(),
       bb = nil,
       center_pos = vec3(),
-      front_pos = nil,
+      front_pos = vec3(),
       rear_pos = vec3(),
       velocity = vec3(),
       speed = nil,
-      acceleration = vec3()
+      acceleration = vec3(),
+      -- Cached once per frame from a single getHalfExtents() call, so hot
+      -- loops can read props.half_x/y/z instead of re-allocating a vec3
+      -- per candidate vehicle per frame.
+      half_x = nil,
+      half_y = nil,
+      half_z = nil,
+      _frame = -1
     }
+    vehs_props_reusing[id] = props
   end
 
-  local props = vehs_props_reusing[veh:getID()]
+  -- Same vehicle state within one frame: every system (ACC, FCM, sensors,
+  -- lidar, lane centering) asks for these properties, and the C++ side has
+  -- not moved between calls. Recomputing cost ~6 C++ calls plus a fresh
+  -- OBB and several vec3s per call.
+  if frame_counter ~= 0 and props._frame == frame_counter then
+    return props
+  end
+  props._frame = frame_counter
 
   props.name = veh:getJBeamFilename()
-  props.id = veh:getID()
+  props.id = id
 
   --Direction vectors of vehicle
   props.dir:set(veh.obj:getDirectionVector())
   props.dir_up:set(veh.obj:getDirectionVectorUp())
-  props.dir_right = props.dir:cross(props.dir_up)
+  props.dir_right:set(props.dir:cross(props.dir_up))
 
   --Bounding box of vehicle
   props.bb = veh:getSpawnWorldOOBB()
   props.center_pos:set(props.bb:getCenter())
-  props.front_pos = props.center_pos + props.dir * veh:getSpawnAABBRadius()
+  local half_extents = props.bb:getHalfExtents()
+  props.half_x, props.half_y, props.half_z = half_extents.x, half_extents.y, half_extents.z
+  local spawn_radius = veh:getSpawnAABBRadius()
+  props.front_pos:set(
+    props.center_pos.x + props.dir.x * spawn_radius,
+    props.center_pos.y + props.dir.y * spawn_radius,
+    props.center_pos.z + props.dir.z * spawn_radius)
   props.rear_pos:set(veh:getSpawnWorldOOBBRearPoint())
 
   props.velocity:set(veh:getVelocity())
@@ -417,33 +479,51 @@ local function getFuturePosition(veh_props, time, rel_car_pos)
   return veh_pos_future
 end
 
-local function getFuturePositionXY(veh_props, time, rel_car_pos)
-  --Set position, velocity, and acceleration vectors z component to zero
-  --for less error in calculating future position
-  local acc_vec = vec3(-veh_props.acceleration):z0()
+-- Scratch vectors for getFuturePositionXYInto (reused, never escape that
+-- call). Lazily created so module load stays vec3-free (unit-test mocks).
+local _fut_acc, _fut_dir, _fut_up
 
-  local dir_xy = toNormXYVec(veh_props.dir)
-
-  --Convert from local space into world space acceleration vector
-  acc_vec = quatFromDir(dir_xy, vec3(0,0,1)) * acc_vec
-
-  local front_pos_xy = veh_props.front_pos:z0()
-  local center_pos_xy = veh_props.center_pos:z0()
-  local rear_pos_xy = veh_props.rear_pos:z0()
-
-  local velocity_xy = veh_props.velocity:z0()
-
-  local veh_pos_future = vec3(0,0,0)
-
+-- Like getFuturePositionXY but writes into `out` instead of allocating ~8
+-- vec3s per call (z0()/normalized()/quat products). Hot loops that evaluate
+-- many candidate vehicles per frame should call this with their own scratch.
+local function getFuturePositionXYInto(veh_props, time, rel_car_pos, out)
+  local base = nil
   if rel_car_pos == "front" then
-    veh_pos_future = front_pos_xy + (velocity_xy + acc_vec * time) * time
+    base = veh_props.front_pos
   elseif rel_car_pos == "center" then
-    veh_pos_future = center_pos_xy + (velocity_xy + acc_vec * time) * time
+    base = veh_props.center_pos
   elseif rel_car_pos == "rear" then
-    veh_pos_future = rear_pos_xy + (velocity_xy + acc_vec * time) * time
+    base = veh_props.rear_pos
+  end
+  if not base then
+    out:set(0, 0, 0)
+    return out
+  end
+  if not _fut_acc then
+    _fut_acc, _fut_dir, _fut_up = vec3(), vec3(), vec3(0, 0, 1)
   end
 
-  return veh_pos_future
+  -- Normalised XY heading, components only (was toNormXYVec: 2 allocs).
+  local dx, dy = veh_props.dir.x, veh_props.dir.y
+  local dlen = sqrt(dx * dx + dy * dy)
+  if dlen < 1e-9 then
+    dx, dy, dlen = 1, 0, 1
+  end
+  _fut_dir:set(dx / dlen, dy / dlen, 0)
+
+  -- Vehicle-space acceleration (negated, z flattened) rotated into world XY.
+  _fut_acc:set(-veh_props.acceleration.x, -veh_props.acceleration.y, 0)
+  _fut_acc:set(quatFromDir(_fut_dir, _fut_up) * _fut_acc)
+
+  out:set(
+    base.x + (veh_props.velocity.x + _fut_acc.x * time) * time,
+    base.y + (veh_props.velocity.y + _fut_acc.y * time) * time,
+    0)
+  return out
+end
+
+local function getFuturePositionXY(veh_props, time, rel_car_pos)
+  return getFuturePositionXYInto(veh_props, time, rel_car_pos, vec3())
 end
 
 local function getFuturePositionXYWithAcc(veh_props, time, acc_vec, rel_car_pos)
@@ -902,12 +982,23 @@ local function checkIfOtherCarOnSameRoad(my_veh_props, other_veh_props, wps_prop
   return path_len <= (wps_props.start_wp_pos - other_wps_props_in_other_dir.start_wp_pos):length() * 1.05
 end
 
+-- Half extents of a vehicle props table: cached numbers when built by
+-- getVehicleProperties, one getHalfExtents() fetch otherwise.
+local function halfExtentsOf(props)
+  if props.half_x ~= nil then
+    return props.half_x, props.half_y, props.half_z
+  end
+  local h = props.bb:getHalfExtents()
+  return h.x, h.y, h.z
+end
+
 local function getCircularDistance(my_veh_props, other_veh_props)
   local other_bb = other_veh_props.bb
+  local ohx, ohy, ohz = halfExtentsOf(other_veh_props)
 
-  local other_x = other_bb:getHalfExtents().x * vec3(other_bb:getAxis(0))
-  local other_y = other_bb:getHalfExtents().y * vec3(other_bb:getAxis(1))
-  local other_z = other_bb:getHalfExtents().z * vec3(other_bb:getAxis(2))
+  local other_x = ohx * vec3(other_bb:getAxis(0))
+  local other_y = ohy * vec3(other_bb:getAxis(1))
+  local other_z = ohz * vec3(other_bb:getAxis(2))
 
   local shoot_ray_dir = (other_veh_props.center_pos - my_veh_props.front_pos):normalized()
 
@@ -929,13 +1020,13 @@ local function getCircularDistance(my_veh_props, other_veh_props)
 end
 
 local function getStraightDistance(my_veh_props, other_veh_props, front, in_my_vehs_straight_path)
-  local my_bb = my_veh_props.bb
-
   local other_bb = other_veh_props.bb
+  local ohx, ohy, ohz = halfExtentsOf(other_veh_props)
+  local mhx = halfExtentsOf(my_veh_props)
 
-  local other_x = other_bb:getHalfExtents().x * vec3(other_bb:getAxis(0))
-  local other_y = other_bb:getHalfExtents().y * vec3(other_bb:getAxis(1))
-  local other_z = other_bb:getHalfExtents().z * vec3(other_bb:getAxis(2))
+  local other_x = ohx * vec3(other_bb:getAxis(0))
+  local other_y = ohy * vec3(other_bb:getAxis(1))
+  local other_z = ohz * vec3(other_bb:getAxis(2))
 
   local ray_pos = nil
 
@@ -955,8 +1046,8 @@ local function getStraightDistance(my_veh_props, other_veh_props, front, in_my_v
       shoot_ray_dir = -my_veh_props.dir
     end
 
-    local min_distance1, max_distance1 = intersectsRay_OBB(ray_pos + my_veh_props.dir_right * my_bb:getHalfExtents().x * 0.75, shoot_ray_dir, other_veh_props.center_pos, other_x, other_y, other_z)
-    local min_distance2, max_distance2 = intersectsRay_OBB(ray_pos - my_veh_props.dir_right * my_bb:getHalfExtents().x * 0.75, shoot_ray_dir, other_veh_props.center_pos, other_x, other_y, other_z)
+    local min_distance1, max_distance1 = intersectsRay_OBB(ray_pos + my_veh_props.dir_right * mhx * 0.75, shoot_ray_dir, other_veh_props.center_pos, other_x, other_y, other_z)
+    local min_distance2, max_distance2 = intersectsRay_OBB(ray_pos - my_veh_props.dir_right * mhx * 0.75, shoot_ray_dir, other_veh_props.center_pos, other_x, other_y, other_z)
     local min_distance3, max_distance3 = intersectsRay_OBB(ray_pos, shoot_ray_dir, other_veh_props.center_pos, other_x, other_y, other_z)
 
     min_distance = math.min(min_distance1, min_distance2, min_distance3)
@@ -986,6 +1077,7 @@ M.getVehicleProperties = getVehicleProperties
 M.toNormXYVec = toNormXYVec
 M.getFuturePosition = getFuturePosition
 M.getFuturePositionXY = getFuturePositionXY
+M.getFuturePositionXYInto = getFuturePositionXYInto
 M.getFuturePositionXYWithAcc = getFuturePositionXYWithAcc
 M.getWaypointPosition = getWaypointPosition
 M.getLaneWidth = getLaneWidth

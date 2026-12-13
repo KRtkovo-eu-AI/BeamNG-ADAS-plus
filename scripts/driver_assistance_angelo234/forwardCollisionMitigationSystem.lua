@@ -7,28 +7,43 @@ local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
 --holding = car is stopped and system is holding the brakes
 local system_state = "ready"
 
+-- Half extents come from the props cache (one getHalfExtents() per vehicle
+-- per frame in extraUtils) instead of a fresh vec3-returning C++ call here.
 local function getMyVehBoundingBox(my_veh_props)
   local my_bb = my_veh_props.bb
+  local hx = my_veh_props.half_x or my_bb:getHalfExtents().x
+  local hy = my_veh_props.half_y or my_bb:getHalfExtents().y
+  local hz = my_veh_props.half_z or my_bb:getHalfExtents().z
 
-  local my_x = my_bb:getHalfExtents().x * vec3(my_bb:getAxis(0)) * 0.8 -- width
-  local my_y = my_bb:getHalfExtents().y * vec3(my_bb:getAxis(1)) -- length
-  local my_z = my_bb:getHalfExtents().z * vec3(my_bb:getAxis(2)) * 2 -- height
+  local my_x = hx * vec3(my_bb:getAxis(0)) * 0.8 -- width
+  local my_y = hy * vec3(my_bb:getAxis(1)) -- length
+  local my_z = hz * vec3(my_bb:getAxis(2)) * 2 -- height
 
   return my_x, my_y, my_z
 end
 
 local function getOtherVehBoundingBox(other_veh_props, distance)
   local other_bb = other_veh_props.bb
+  local hx = other_veh_props.half_x or other_bb:getHalfExtents().x
+  local hy = other_veh_props.half_y or other_bb:getHalfExtents().y
+  local hz = other_veh_props.half_z or other_bb:getHalfExtents().z
 
-  local other_x = other_bb:getHalfExtents().x * vec3(other_bb:getAxis(0)) -- width
-  local other_y = other_bb:getHalfExtents().y * vec3(other_bb:getAxis(1)) * (1 + distance / 25.0) -- length
-  local other_z = other_bb:getHalfExtents().z * vec3(other_bb:getAxis(2)) * 2 -- height
+  local other_x = hx * vec3(other_bb:getAxis(0)) -- width
+  local other_y = hy * vec3(other_bb:getAxis(1)) * (1 + distance / 25.0) -- length
+  local other_z = hz * vec3(other_bb:getAxis(2)) * 2 -- height
 
   return other_x, other_y, other_z
 end
 
+-- Scratch outputs for the TTC loop: the my/other future positions are only
+-- consumed by the overlapsOBB_OBB call immediately below. Lazily created so
+-- module load stays vec3-free (unit-test mocks).
+local _my_pos_future, _other_pos_future
+
 --Check if we'll actually crash at TTC
-local function checkIfCarsIntersectAtTTC(my_veh_props, other_veh_props, data, lateral_acc_to_avoid_collision)
+--my_x/my_y/my_z: own bounding box, computed once by the caller and reused
+--for every candidate vehicle (it does not change between candidates).
+local function checkIfCarsIntersectAtTTC(my_veh_props, other_veh_props, data, lateral_acc_to_avoid_collision, my_x, my_y, my_z)
   --Calculate TTC
   local vel_rel = (my_veh_props.velocity - other_veh_props.velocity):length()
   local speed_rel = my_veh_props.speed - other_veh_props.speed
@@ -41,15 +56,17 @@ local function checkIfCarsIntersectAtTTC(my_veh_props, other_veh_props, data, la
   --Capping to 5 seconds to prevent too much error in predicting position
   local ttc = math.min(data.distance / vel_rel, 5)
 
-  local my_veh_pos_future = extra_utils.getFuturePositionXY(my_veh_props, ttc, "front")
-  local other_veh_pos_future = extra_utils.getFuturePositionXY(other_veh_props, ttc, "center")
+  local my_veh_pos_future = extra_utils.getFuturePositionXYInto(my_veh_props, ttc, "front", _my_pos_future or vec3())
+  local other_veh_pos_future = extra_utils.getFuturePositionXYInto(other_veh_props, ttc, "center", _other_pos_future or vec3())
+  _my_pos_future, _other_pos_future = my_veh_pos_future, other_veh_pos_future
 
 
   --Calculate the bounding boxes of both vehicles
 
-  --My BB
-  -- width, length, height
-  local my_x, my_y, my_z = getMyVehBoundingBox(my_veh_props)
+  --My BB (width, length, height), unless the caller supplied it
+  if my_x == nil then
+    my_x, my_y, my_z = getMyVehBoundingBox(my_veh_props)
+  end
 
   --Other BB
   -- width, length, height
@@ -72,13 +89,16 @@ local function getVehicleCollidingWith(dt, my_veh_props, data_table)
 
   --Analyze the trajectory of other vehicles with my trajectory
   --to see if collision imminent
-  for _, data in pairs(data_table) do
-    --Other vehicle properties
-    local other_veh_props = extra_utils.getVehicleProperties(data.other_veh)
+  --Own bounding box is identical for every candidate: build it once.
+  local my_x, my_y, my_z = getMyVehBoundingBox(my_veh_props)
+
+  for _, data in ipairs(data_table) do
+    --Other vehicle properties (sensorSystem already resolved them this poll)
+    local other_veh_props = data.other_veh_props or extra_utils.getVehicleProperties(data.other_veh)
 
     local this_rel_vel = (my_veh_props.velocity - other_veh_props.velocity):length()
 
-    local overlap = checkIfCarsIntersectAtTTC(my_veh_props, other_veh_props, data, 0.1)
+    local overlap = checkIfCarsIntersectAtTTC(my_veh_props, other_veh_props, data, 0.1, my_x, my_y, my_z)
 
     if overlap then
       if data.distance <= distance then
@@ -99,14 +119,17 @@ local function getVehicleCollidingWithInLane(dt, my_veh_props, data_table, later
 
   --Analyze the trajectory of other vehicles with my trajectory
   --to see if collision imminent
-  for _, data in pairs(data_table) do
-    --Other vehicle properties
-    local other_veh_props = extra_utils.getVehicleProperties(data.other_veh)
+  local my_half_x = my_veh_props.half_x or my_veh_props.bb:getHalfExtents().x
+  local my_speed = my_veh_props.velocity:length()
+  for _, data in ipairs(data_table) do
+    --Other vehicle properties (sensorSystem already resolved them this poll)
+    local other_veh_props = data.other_veh_props or extra_utils.getVehicleProperties(data.other_veh)
+    local other_half_x = other_veh_props.half_x or other_veh_props.bb:getHalfExtents().x
 
     local this_rel_vel = (my_veh_props.velocity - other_veh_props.velocity):length()
 
-    if this_rel_vel > my_veh_props.velocity:length() then
-      this_rel_vel = my_veh_props.velocity:length() * (my_veh_props.velocity:length() / this_rel_vel)
+    if this_rel_vel > my_speed then
+      this_rel_vel = my_speed * (my_speed / this_rel_vel)
     end
 
     --Deactivate system if this car is slower than other car
@@ -121,21 +144,25 @@ local function getVehicleCollidingWithInLane(dt, my_veh_props, data_table, later
 
         --debugDrawer:drawTextAdvanced((other_veh_props.front_pos), String(other_lat_dist_from_wp),  ColorF(1,1,1,1), true, false, ColorI(0,0,0,192))
 
-        if my_lat_dist_from_wp - my_veh_props.bb:getHalfExtents().x * 0.6 < other_lat_dist_from_wp + other_veh_props.bb:getHalfExtents().x
-        and my_lat_dist_from_wp + my_veh_props.bb:getHalfExtents().x * 0.6 > other_lat_dist_from_wp - other_veh_props.bb:getHalfExtents().x
+        if my_lat_dist_from_wp - my_half_x * 0.6 < other_lat_dist_from_wp + other_half_x
+        and my_lat_dist_from_wp + my_half_x * 0.6 > other_lat_dist_from_wp - other_half_x
         then
           --debugDrawer:drawSphere((other_veh_props.center_pos), 1, ColorF(0,1,0,1))
 
-          local wp_start_end = data.my_veh_wps_props.end_wp_pos - data.my_veh_wps_props.start_wp_pos
-          local wp_dir = wp_start_end:normalized()
-
-          local perp_vec = vec3(wp_dir.y, -wp_dir.x)
-
-          local vel_comp = my_veh_props.velocity:dot(perp_vec)
+          --Lateral velocity component: dot(velocity, perp(wp_dir)) worked out
+          --in scalars (was 3 vec3 allocs: sub, normalized, perp constructor).
+          local wp_dx = data.my_veh_wps_props.end_wp_pos.x - data.my_veh_wps_props.start_wp_pos.x
+          local wp_dy = data.my_veh_wps_props.end_wp_pos.y - data.my_veh_wps_props.start_wp_pos.y
+          local wp_dz = data.my_veh_wps_props.end_wp_pos.z - data.my_veh_wps_props.start_wp_pos.z
+          local wp_len = math.sqrt(wp_dx * wp_dx + wp_dy * wp_dy + wp_dz * wp_dz)
+          local vel_comp = 0
+          if wp_len > 1e-9 then
+            vel_comp = (my_veh_props.velocity.x * wp_dy - my_veh_props.velocity.y * wp_dx) / wp_len
+          end
 
           --Collision may be possible
-          if (my_lat_dist_from_wp - my_veh_props.bb:getHalfExtents().x) + vel_comp * ttc < other_lat_dist_from_wp + other_veh_props.bb:getHalfExtents().x
-          and (my_lat_dist_from_wp + my_veh_props.bb:getHalfExtents().x) + vel_comp * ttc > other_lat_dist_from_wp - other_veh_props.bb:getHalfExtents().x
+          if (my_lat_dist_from_wp - my_half_x) + vel_comp * ttc < other_lat_dist_from_wp + other_half_x
+          and (my_lat_dist_from_wp + my_half_x) + vel_comp * ttc > other_lat_dist_from_wp - other_half_x
           then
 
             --If this distance is less than current min distance
