@@ -1639,7 +1639,16 @@ timers.ve_fetch_command = [==[
     lights = _ev.lights, turnsignal = _ev.turnsignal,
     signal_left_input = _ev.signal_left_input, signal_L = _ev.signal_L,
     signal_right_input = _ev.signal_right_input, signal_R = _ev.signal_R,
-    hazard = _ev.hazard, signal_warn = _ev.signal_warn}) .. "')"
+    hazard = _ev.hazard, signal_warn = _ev.signal_warn,
+    -- Bell 407 stabilized gimbal world frame (407gimbal.lua; nil on other vehicles)
+    b407_gimbal_origin_x = _ev.b407_gimbal_origin_x, b407_gimbal_origin_y = _ev.b407_gimbal_origin_y,
+    b407_gimbal_origin_z = _ev.b407_gimbal_origin_z,
+    b407_gimbal_fwd_x = _ev.b407_gimbal_fwd_x, b407_gimbal_fwd_y = _ev.b407_gimbal_fwd_y,
+    b407_gimbal_fwd_z = _ev.b407_gimbal_fwd_z,
+    b407_gimbal_right_x = _ev.b407_gimbal_right_x, b407_gimbal_right_y = _ev.b407_gimbal_right_y,
+    b407_gimbal_right_z = _ev.b407_gimbal_right_z,
+    b407_gimbal_up_x = _ev.b407_gimbal_up_x, b407_gimbal_up_y = _ev.b407_gimbal_up_y,
+    b407_gimbal_up_z = _ev.b407_gimbal_up_z}) .. "')"
   _p[#_p + 1] = 'angular_speed_angelo234 = ' .. obj:getYawAngularVelocity()
   _p[#_p + 1] = 'rotation_angelo234 = ' .. vec3(obj:getRollPitchYaw()):__tostring()
   if controller.mainController.onSerialize ~= nil then
@@ -1719,6 +1728,42 @@ function sensor_state.lidarScan(name, ...)
   local c = sensor_state.lidar.cost[name]
   sensor_state.lidar.cost[name] = c and (c * 0.8 + dt * 0.2) or dt
   return hits
+end
+
+-- Bell 407 stabilized gimbal (407gimbal.lua in the Bell407 mod) publishes its
+-- platform pose in world space via electrics. When present, the airborne scan
+-- originates at the platform centre and points along the platform down axis,
+-- so flight pitch/roll of the airframe no longer tilts the swath. Hung off
+-- sensor_state (no new main-chunk local, see ve_fetch note above).
+function sensor_state.gimbalFrame()
+  local ev = electrics_values_angelo234
+  if type(ev) ~= 'table' then return nil end
+  local nums = {
+    ev.b407_gimbal_origin_x, ev.b407_gimbal_origin_y, ev.b407_gimbal_origin_z,
+    ev.b407_gimbal_fwd_x, ev.b407_gimbal_fwd_y, ev.b407_gimbal_fwd_z,
+    ev.b407_gimbal_right_x, ev.b407_gimbal_right_y, ev.b407_gimbal_right_z,
+    ev.b407_gimbal_up_x, ev.b407_gimbal_up_y, ev.b407_gimbal_up_z
+  }
+  for i = 1, #nums do
+    if type(nums[i]) ~= 'number' or nums[i] ~= nums[i] then return nil end
+  end
+  local fwd = vec3(nums[4], nums[5], nums[6])
+  local right = vec3(nums[7], nums[8], nums[9])
+  local up = vec3(nums[10], nums[11], nums[12])
+  if fwd:length() < 1e-6 or right:length() < 1e-6 or up:length() < 1e-6 then return nil end
+  fwd = fwd:normalized()
+  right = right:normalized()
+  up = up:normalized()
+  -- Sanity: published axes must be (roughly) orthonormal; guards stale/garbage data.
+  if math.abs(fwd:dot(up)) > 0.35 or math.abs(right:dot(up)) > 0.35 or math.abs(fwd:dot(right)) > 0.35 then
+    return nil
+  end
+  return {
+    origin = vec3(nums[1], nums[2], nums[3]),
+    fwd = fwd,
+    right = right,
+    up = up
+  }
 end
 
 local function frontLidarLoop()
@@ -1822,7 +1867,15 @@ local function updateAirborneVirtualLidar(dt, veh)
         local upLen = upVec:length()
         if upLen >= 1e-6 then
           local upNorm = upVec * (1 / upLen)
-          local origin = vec3(pos.x, pos.y, pos.z) - upNorm * C.AERIAL_LIDAR_MOUNT_OFFSET
+          -- Stabilized gimbal (Bell 407, see sensor_state.gimbalFrame): when
+          -- present, originate the scan at the platform centre and point it
+          -- along the platform down axis instead of the airframe down axis.
+          -- Points are still stored/classified in the level (dir/right/up)
+          -- frame below, so deskew and PCD publishing are unaffected.
+          local gim = sensor_state.gimbalFrame()
+          local origin = gim and gim.origin or (vec3(pos.x, pos.y, pos.z) - upNorm * C.AERIAL_LIDAR_MOUNT_OFFSET)
+          local scanDir = gim and (-gim.up) or (-upNorm)
+          local scanUp = gim and gim.fwd or dir
           virtual_lidar_frames[frameIndex] = {
             origin = origin,
             dir = dir,
@@ -1832,8 +1885,8 @@ local function updateAirborneVirtualLidar(dt, veh)
           aerial_lidar_frame_times[frameIndex] = aerial_lidar_clock
           local hits = virtual_lidar.scan(
             origin,
-            -upNorm,
-            dir,
+            scanDir,
+            scanUp,
             C.AERIAL_LIDAR_SCAN_RANGE,
             C.AERIAL_LIDAR_H_FOV,
             C.AERIAL_LIDAR_V_FOV,
@@ -2458,8 +2511,13 @@ local function buildCurrentFrame(veh)
     end
   end
   if variant == 'aerial' then
+    -- Keep the current-frame origin consistent with the scan frames: the
+    -- gimbal platform centre when a stabilized Bell 407 gimbal is fitted.
+    local gim = sensor_state.gimbalFrame()
     local upLen = upVec:length()
-    if upLen >= 1e-6 then
+    if gim then
+      origin = gim.origin
+    elseif upLen >= 1e-6 then
       local upNorm = upVec * (1 / upLen)
       origin = vec3(pos.x, pos.y, pos.z) - upNorm * C.AERIAL_LIDAR_MOUNT_OFFSET
     else
