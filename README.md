@@ -1,9 +1,9 @@
 # Advanced Driver Assistance Systems Plus (ADAS+) for BeamNG
 
-**Version:** 2.02 
-**Author:** KRtekTM, angelo234  
+**Version:** 2.03  
+**Author:** KRtekTM, angelo234, Henner4746  
 **First Release:** March 31, 2021  
-**Last Update:** July 1, 2026  
+**Last Update:** December 13, 2026  
 
 ---
 
@@ -55,10 +55,10 @@ _(warning: LiDAR, Lane Centering Assist, Obstacle Collision Assist and Autopilot
   Captures the environment as a point cloud that can be exported to disk or streamed over TCP with intensity tags for easy filtering in external tooling.
 
 - **Lane Centering Assist**  
-  Tracks lane geometry and AI navigation data to blend steering corrections, warns as you drift toward the edge of the lane and chimes when the assist arms or disengages.
+  Tracks lane geometry and AI navigation data to blend steering corrections, warns as you drift toward the edge of the lane and chimes when the assist arms or disengages (sounds can be turned off, see Controls).
 
 - **Autopilot**  
-  Hands full control to the BeamNG AI driver once a navigation destination is selected, automatically disengaging if prerequisites are no longer met or if Lane Centering Assist is active.
+  Hands full control to the BeamNG AI driver once a navigation destination is selected, automatically disengaging if prerequisites are no longer met or if Lane Centering Assist is active. Target speed can be raised above the speed limit with the Autopilot Speed bindings.
 
 ---
 
@@ -103,11 +103,11 @@ The obstacle mitigation module mixes front radar sensors with the optional LiDAR
 
 ### Lane Centering Assist
 
-Lane Centering Assist relies on the dedicated sensor pack and AI lane data. When you toggle it on the system arms itself, waiting for sufficient speed and a valid lane model before fading in steering assistance. A double chime announces activation, and another plays if the driver overrides the assist or if it disengages because lane markings disappear, the vehicle leaves the road or you signal a manual manoeuvre. The assist can preview navigation nodes to anticipate turns, blends its steering request with your input, and warns when you drift toward the edge of the lane.
+Lane Centering Assist relies on the dedicated sensor pack and AI lane data. When you toggle it on the system arms itself, waiting for sufficient speed and a valid lane model before fading in steering assistance. A double chime announces activation, and another plays if the driver overrides the assist or if it disengages because lane markings disappear, the vehicle leaves the road or you signal a manual manoeuvre. The assist can preview navigation nodes to anticipate turns, blends its steering request with your input, and warns when you drift toward the edge of the lane. If the chimes/warning tones bother you, turn the Lane Centering sound off with the **Toggle Lane Centering Sound** binding (default: `Numpad 1`) or the console command `extensions.driver_assistance_angelo234.toggleLaneCenteringSound()`.
 
 ### Autopilot
 
-Autopilot piggybacks on BeamNG’s navigation AI: once the hardware slot is installed and a destination is marked on the map, toggling the system hands full control to the AI driver. The module keeps the AI retargeted as the route updates and automatically disengages if the destination is cleared, the route cannot be resolved, the hardware is removed or Lane Centering Assist is active.
+Autopilot piggybacks on BeamNG’s navigation AI: once the hardware slot is installed and a destination is marked on the map, toggling the system hands full control to the AI driver. The module keeps the AI retargeted as the route updates and automatically disengages if the destination is cleared, the route cannot be resolved, the hardware is removed or Lane Centering Assist is active. By default the AI follows the road speed limit; the **Autopilot Speed + / −** bindings (default: `Numpad 2` / `Numpad 4`) raise/lower its target speed (lowering to the minimum returns to speed-limit mode), also available from the console as `extensions.driver_assistance_angelo234.changeAutopilotSpeed(deltaKmh)` or `setAutopilotMaxSpeed(speedMs)`.
 
 ---
 
@@ -139,16 +139,16 @@ Autopilot piggybacks on BeamNG’s navigation AI: once the hardware slot is inst
      - Release occurs when accelerator is pressed or after 3 seconds.  
 
    - Automatic Headlight Dimming:
-     - Toggle via key binding. After enabling, when using high beams, system will auto-dim if other vehicles are detected.
+     - Enabled by default when the part is installed. Toggle it with the key binding (default: `Numpad .`) or from the console: `extensions.driver_assistance_angelo234.toggleAutoHeadlightSystem(true)` / `(false)` to set the state explicitly, or `toggleAutoHeadlightSystem()` to flip it. After enabling, switch to high beams — the system will auto-dim when other vehicles are detected ahead and restore high beams afterwards.
 
    - Obstacle Collision Automatic Emergency Braking:
      - Monitors for static obstacles ahead once the sensor suite is installed. The assist can be toggled via the Vehicle control binding and will flash the hazard lights while braking.
 
    - Lane Centering Assist:
-     - Requires the dedicated lane sensor part. Toggle the assist via the Vehicle control binding—once armed it engages automatically when lane data and speed criteria are met, and it disengages if you steer past the lane edge or leave the road.
+     - Requires the dedicated lane sensor part. Toggle the assist via the Vehicle control binding (default: `Numpad +`)—once armed it engages automatically when lane data and speed criteria are met, and it disengages if you steer past the lane edge or leave the road. The activation/warning sounds can be turned off separately (default: `Numpad 1`).
 
    - Autopilot:
-     - Requires a navigation target on the world map and the Autopilot hardware slot. Activate it with the Vehicle control binding; the system relinquishes control automatically if the destination is cleared or Lane Centering Assist is active.
+     - Requires a navigation target on the world map and the Autopilot hardware slot. Activate it with the Vehicle control binding (default: `Numpad 0`); the system relinquishes control automatically if the destination is cleared or Lane Centering Assist is active. Adjust its target speed with `Numpad 2` / `Numpad 4` (lowering to the minimum returns to following the speed limit).
 
    - Virtual LiDAR:
      - Install either the 12-phase LFO LiDAR or the Airborne Survey LiDAR in the Driver Assistance System Plus slot—only one pod can be active at a time, and the debug viewer/exporter automatically follows the installed hardware.
@@ -158,8 +158,27 @@ Autopilot piggybacks on BeamNG’s navigation AI: once the hardware slot is inst
 
 ## Controls (Key Bindings)
 
-- **‘8’** key (or **‘9’** for buses) — Toggle back-up camera when in neutral or reverse.  
-- Vehicle control bindings are provided for toggling the collision mitigation systems (forward, reverse, obstacle), adjusting Adaptive Cruise Control, and enabling Lane Centering Assist or Autopilot—configure them under **Options → Controls → Vehicle**.
+- **‘8’** key (or **‘9’** for buses) — Toggle back-up camera when in neutral or reverse.
+- Vehicle control bindings are provided for toggling the collision mitigation systems (forward, reverse, obstacle), adjusting Adaptive Cruise Control, and enabling Lane Centering Assist or Autopilot—configure them under **Options → Controls → Vehicle**. Defaults shipped with the mod:
+
+  | Binding | Default key |
+  |---|---|
+  | Toggle Forward Collision Mitigation | `Numpad /` |
+  | Toggle Reverse Collision Mitigation | `Numpad *` |
+  | Toggle Obstacle Collision Mitigation | `Numpad -` |
+  | Toggle Auto Headlight Dimming | `Numpad .` |
+  | Toggle Lane Centering Assist | `Numpad +` |
+  | Toggle Lane Centering Sound | `Numpad 1` |
+  | Toggle Autopilot | `Numpad 0` |
+  | Autopilot Speed + / − | `Numpad 2` / `Numpad 4` |
+  | Toggle Adaptive Cruise Control | `Shift + \` |
+  | ACC Set Speed / Speed + / Speed − | `\` / `=` / `-` |
+  | ACC Following Distance + / − | `Shift + =` / `Shift + -` |
+  | Toggle Traffic Sign Recognition | `Numpad 8` |
+  | Toggle Evasive Steering Assist | `Numpad 9` |
+  | Toggle Auto Park Assist | `Numpad 6` |
+  | Cycle Driving Profile | `Numpad 3` |
+  | Toggle Overtake Assist | `Numpad 5` |
 
 ---
 
@@ -193,16 +212,21 @@ Autopilot piggybacks on BeamNG’s navigation AI: once the hardware slot is inst
 
 ## Version History
 
-- **angelo234's ADAS mod v1.35** — April 8, 2025 (the base code)  
-- Earlier versions include fixes, optimizations and updates to adapt to BeamNG updates.  
-- **KRtekTM's ADAS+ mode v2.01** - September 25, 2025 (latest)
+- **angelo234's ADAS mod v1.35** — April 8, 2025 (the base code)
+- Earlier versions include fixes, optimizations and updates to adapt to BeamNG updates.
+- **KRtekTM's ADAS+ mode v2.01** - September 25, 2025
 - Introduced Self-driving system: LiDAR, Obstacle Collision System, Lane Centering Assist, Autopilot
+- **KRtekTM's ADAS+ mode v2.02** - July 1, 2026
+- Performance improvements: strongly reduced per-frame Lua garbage and Vehicle-Lua ↔ Game-Engine-Lua traffic (per-frame vehicle-property caching, single combined electrics/input transfer at the consuming systems' 60 Hz rate, hoisted bounding-box calculations)
+- **KRtekTM's ADAS+ mode v2.03** - December 13, 2026 (latest)
+- Forum-reported bug fixes: Automatic Headlight Dimming activation (working toggle + key binding), Obstacle Collision AEB detection range and false braking in turns/on inclines, Forward AEB behavior under Autopilot, optional Lane Centering Assist sounds, Autopilot target-speed control and reverse-blocking disengage; UI apps no longer spam Lua errors when the extension getter is unavailable
+- Contributions by **Henner4746** (BeamNG.Earth road-graph fixes, virtual-LiDAR scan-cost rate limiting)
 
 ---
 
 ## License & Credits
 
-- Mod created by **KRtekTM**, extended version based on original code of **angelo234**.  
+- Mod created by **KRtekTM** (with contributions by **Henner4746**, including BeamNG.Earth road-graph fixes and virtual-LiDAR scan-cost rate limiting), extended version based on original code of **angelo234**.  
 - Beta testers of the original mod: nick12345, ShaunJunior2006112, atomcrash07, crashitall.  
 - If you use or modify this mod, please retain credit to the original author.  
 
