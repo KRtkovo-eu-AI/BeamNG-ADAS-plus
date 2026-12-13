@@ -107,8 +107,9 @@ local function getNearbyVehicles(dt, my_veh_props, max_dist, in_front)
 
   -- vehiclesIterator() is the zero-GC GELUA way to walk vehicles (see the
   -- BeamNG performance docs); be:getObject(i) allocates a wrapper per call.
+  -- NOTE: it yields (id, vehicle) pairs, not just vehicles (ge_utils.lua).
   if type(vehiclesIterator) == "function" then
-    for other_veh in vehiclesIterator() do
+    for _, other_veh in vehiclesIterator() do
       processVehicle(other_veh)
     end
   else

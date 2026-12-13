@@ -142,9 +142,24 @@ local function getVehicleCollidingWithInLane(dt, my_veh_props, data_table, later
         local my_lat_dist_from_wp = data.my_veh_wps_props.lat_dist_from_wp
         local other_lat_dist_from_wp = data.other_veh_wps_props.lat_dist_from_wp
 
-        --debugDrawer:drawTextAdvanced((other_veh_props.front_pos), String(other_lat_dist_from_wp),  ColorF(1,1,1,1), true, false, ColorI(0,0,0,192))
+        --Skip vehicles whose road segment runs across ours (cross traffic at
+        --junctions): their lateral distance is measured on a different road,
+        --so comparing it against ours produced false braking in turns.
+        --Same-road vehicles ahead are near-parallel to our segment.
+        local my_dx = data.my_veh_wps_props.end_wp_pos.x - data.my_veh_wps_props.start_wp_pos.x
+        local my_dy = data.my_veh_wps_props.end_wp_pos.y - data.my_veh_wps_props.start_wp_pos.y
+        local my_dz = data.my_veh_wps_props.end_wp_pos.z - data.my_veh_wps_props.start_wp_pos.z
+        local ot_dx = data.other_veh_wps_props.end_wp_pos.x - data.other_veh_wps_props.start_wp_pos.x
+        local ot_dy = data.other_veh_wps_props.end_wp_pos.y - data.other_veh_wps_props.start_wp_pos.y
+        local ot_dz = data.other_veh_wps_props.end_wp_pos.z - data.other_veh_wps_props.start_wp_pos.z
+        local my_wplen = math.sqrt(my_dx * my_dx + my_dy * my_dy + my_dz * my_dz)
+        local ot_wplen = math.sqrt(ot_dx * ot_dx + ot_dy * ot_dy + ot_dz * ot_dz)
+        local aligned = my_wplen > 1e-9 and ot_wplen > 1e-9
+          and (my_dx * ot_dx + my_dy * ot_dy + my_dz * ot_dz) / (my_wplen * ot_wplen) >= 0.5
 
-        if my_lat_dist_from_wp - my_half_x * 0.6 < other_lat_dist_from_wp + other_half_x
+        --debugDrawer:drawTextAdvanced((other_veh_props.front_pos), String(other_lat_dist_from_wp),  ColorF(1,1,1,1), true, false, ColorF(1,1,1,1))
+
+        if aligned and my_lat_dist_from_wp - my_half_x * 0.6 < other_lat_dist_from_wp + other_half_x
         and my_lat_dist_from_wp + my_half_x * 0.6 > other_lat_dist_from_wp - other_half_x
         then
           --debugDrawer:drawSphere((other_veh_props.center_pos), 1, ColorF(0,1,0,1))
@@ -220,8 +235,11 @@ local function disableAdaptiveCruiseControl()
 end
 
 local function performEmergencyBraking(dt, veh, aeb_params, time_before_braking, speed)
-  --If throttle or brake is highly requested then override braking
-  if input_throttle_angelo234 > 0.5 or input_brake_angelo234 > 0.3 then
+  --If throttle or brake is highly requested then override braking.
+  --With Autopilot engaged those inputs come from the AI, not the driver:
+  --they must not cancel emergency braking, or the AI (which drives with
+  --avoidCars off) accelerates straight through whatever is ahead.
+  if not autopilot_mode_active_angelo234 and (input_throttle_angelo234 > 0.5 or input_brake_angelo234 > 0.3) then
     if system_state == "braking" then
       veh:queueLuaCommand("electrics.values.brakeOverride = nil")
       veh:queueLuaCommand("electrics.values.throttleOverride = nil")

@@ -55,21 +55,25 @@ local function scan(origin, dir, up, maxDist, hFov, vFov, hRes, vRes, minDist, i
       return hCount, vCount, hCount * vCount
     end
     local _, _, total = count(hStep, vStep)
-    local guard = 0
-    while total > maxRays and guard < 64 do
-      local newVStep = vStep + baseVStep
-      local _, _, reduced = count(hStep, newVStep)
-      if reduced >= total then break end
-      vStep = newVStep
-      total = reduced
-      guard = guard + 1
-    end
+    -- Reduce the horizontal step first: obstacles are usually detected by
+    -- their vertical extent, so thinning the vertical rays first (the old
+    -- order) left too few rows to hit an obstacle's height band beyond
+    -- ~10 m. Only when horizontal thinning stalls do we thin vertically.
     guard = 0
     while total > maxRays and guard < 64 do
       local newHStep = hStep + baseHStep
       local _, _, reduced = count(newHStep, vStep)
       if reduced >= total then break end
       hStep = newHStep
+      total = reduced
+      guard = guard + 1
+    end
+    guard = 0
+    while total > maxRays and guard < 64 do
+      local newVStep = vStep + baseVStep
+      local _, _, reduced = count(hStep, newVStep)
+      if reduced >= total then break end
+      vStep = newVStep
       total = reduced
       guard = guard + 1
     end

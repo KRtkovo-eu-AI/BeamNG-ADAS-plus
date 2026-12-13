@@ -134,26 +134,37 @@ angular.module('beamng.apps')
         }
       });
 
-      // Also poll directly as fallback
-      var pollTimer = setInterval(function () {
-        bngApi.engineLua(
-          'extensions.driver_assistance_angelo234.getADASStatus()',
-          function (result) {
-            if (result) onMessage(result);
+      // Also poll directly as fallback, but only once the extension actually
+      // exposes the getter: calling a missing field from Lua spams FATAL
+      // errors several times per second.
+      var pollTimer = null;
+      var probeTimer = setInterval(function () {
+        bngApi.engineLua('(extensions.driver_assistance_angelo234 or {}).getADASStatus ~= nil', function (present) {
+          if (present === true && !pollTimer) {
+            clearInterval(probeTimer);
+            probeTimer = null;
+            pollTimer = setInterval(function () {
+              bngApi.engineLua(
+                'extensions.driver_assistance_angelo234.getADASStatus()',
+                function (result) {
+                  if (result) onMessage(result);
+                }
+              );
+            }, 500);
+            // Initial load
+            bngApi.engineLua(
+              'extensions.driver_assistance_angelo234.getADASStatus()',
+              function (result) {
+                if (result) onMessage(result);
+              }
+            );
           }
-        );
-      }, 500);
-
-      // Initial load
-      bngApi.engineLua(
-        'extensions.driver_assistance_angelo234.getADASStatus()',
-        function (result) {
-          if (result) onMessage(result);
-        }
-      );
+        });
+      }, 1000);
 
       $scope.$on('$destroy', function () {
-        clearInterval(pollTimer);
+        if (probeTimer) clearInterval(probeTimer);
+        if (pollTimer) clearInterval(pollTimer);
         if (typeof unbind === 'function') unbind();
       });
     }],

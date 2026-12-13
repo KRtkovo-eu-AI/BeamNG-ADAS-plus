@@ -15,7 +15,11 @@
     {"action":"toggle_evasive_steering","control":"numpad9"},
     {"action":"toggle_auto_park","control":"numpad6"},
     {"action":"cycle_driving_profile","control":"numpad3"},
-    {"action":"toggle_overtake","control":"numpad5"}
+    {"action":"toggle_overtake","control":"numpad5"},
+    {"action":"toggle_lca_sound","control":"numpad1"},
+    {"action":"toggle_autopilot_assist","control":"numpad0"},
+    {"action":"inc_autopilot_speed","control":"numpad2"},
+    {"action":"dec_autopilot_speed","control":"numpad4"}
   ],
   "devicetype":"keyboard",
   "guid":"{6F1D2B61-D5A0-11CF-BFC7-444553540000}",

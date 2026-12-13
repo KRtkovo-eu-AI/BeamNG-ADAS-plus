@@ -29,18 +29,21 @@ end
 
 --If system just switched on, then check if headlights are already in high-beam mode
 --if they are, then make note of it
+--BeamNG electrics expose lights_state/lights as numbers (0=off, 1=low, 2=high);
+--string/boolean forms are normalised defensively.
 local function getLightState()
-  return electrics_values_angelo234["lights_state"]
-    or electrics_values_angelo234["lights"]
-    or 0
+  local v = electrics_values_angelo234["lights_state"]
+  if v == nil then v = electrics_values_angelo234["lights"] end
+  if type(v) == "string" then
+    v = ({ off = 0, low = 1, on = 1, high = 2 })[v:lower()]
+  elseif type(v) == "boolean" then
+    v = v and 1 or 0
+  end
+  return v or 0
 end
 
 local function systemSwitchedOn()
   local light_state = getLightState()
-
-  if electrics_values_angelo234 ~= nil then
-    light_state = electrics_values_angelo234["lights_state"]
-  end
 
   manual_override_state = nil
   pending_light_state = nil
@@ -59,7 +62,7 @@ local function getClosestVehicle(other_vehs_data)
   local distance = 9999
   local other_veh = nil
 
-  for _, other_veh_data in pairs(other_vehs_data) do
+  for _, other_veh_data in ipairs(other_vehs_data) do
     local veh = other_veh_data.other_veh
     local this_distance = other_veh_data.shortest_dist
 

@@ -459,18 +459,29 @@ angular.module('beamng.apps')
         if (result) onData(result);
       }
 
-      var pollTimer = setInterval(function () {
-        bngApi.engineLua(
-          'extensions.driver_assistance_angelo234.getADASStatus()',
-          safeOnData
-        );
-      }, 100);
-
-      // Initial load
-      bngApi.engineLua(
-        'extensions.driver_assistance_angelo234.getADASStatus()',
-        safeOnData
-      );
+      // Polling only starts once the extension actually exposes the getter:
+      // calling a missing field from Lua spams FATAL errors several times
+      // per second.
+      var pollTimer = null;
+      var probeTimer = setInterval(function () {
+        bngApi.engineLua('(extensions.driver_assistance_angelo234 or {}).getADASStatus ~= nil', function (present) {
+          if (present === true && !pollTimer) {
+            clearInterval(probeTimer);
+            probeTimer = null;
+            pollTimer = setInterval(function () {
+              bngApi.engineLua(
+                'extensions.driver_assistance_angelo234.getADASStatus()',
+                safeOnData
+              );
+            }, 100);
+            // Initial load
+            bngApi.engineLua(
+              'extensions.driver_assistance_angelo234.getADASStatus()',
+              safeOnData
+            );
+          }
+        });
+      }, 1000);
 
       // Background render loop — ensures canvas stays drawn even if data
       // flow is interrupted (e.g. extension still initialising).
@@ -564,7 +575,8 @@ angular.module('beamng.apps')
       setTimeout(initResize, 100);
 
       $scope.$on('$destroy', function () {
-        clearInterval(pollTimer);
+        if (probeTimer) clearInterval(probeTimer);
+        if (pollTimer) clearInterval(pollTimer);
         clearInterval(_bgRenderInterval);
         if (typeof unbind === 'function') unbind();
         window.removeEventListener('resize', resize);
