@@ -6,7 +6,7 @@ local M = {}
 local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
 local virtual_lidar = require('scripts/driver_assistance_angelo234/virtualLidar')
 
-local OBSTACLE_LIDAR_MAX_RAYS = 150
+local OBSTACLE_LIDAR_MAX_RAYS = 200
 
 -- system states: "ready", "braking", "holding"
 local system_state = "ready"
@@ -31,6 +31,11 @@ local function frontObstacleDistance(veh, veh_props, aeb_params, speed, front_se
   local maxDistance = aeb_params.sensor_max_distance
   local pos = veh:getPosition()
   local dir = veh:getDirectionVector()
+  -- Road grade from the vehicle's own heading: on a slope the road surface
+  -- ahead rises/dips relative to the horizontal scan plane, and uncorrected
+  -- it was classified as an obstacle (spurious braking on inclines/turns).
+  local horizLen = math.sqrt(dir.x * dir.x + dir.y * dir.y)
+  local grade = horizLen > 1e-6 and math.max(-1, math.min(1, dir.z / horizLen)) or 0
   dir.z = 0
   dir = dir:normalized()
   -- use world up so pitch/roll of the vehicle doesn't tilt the scan
@@ -67,8 +72,8 @@ local function frontObstacleDistance(veh, veh_props, aeb_params, speed, front_se
       maxDistance,
       math.rad(30),
       math.rad(20),
-      30,
-      10,
+      24,
+      16,
       0,
       veh:getID(),
       {maxRays = OBSTACLE_LIDAR_MAX_RAYS}
@@ -100,7 +105,9 @@ local function frontObstacleDistance(veh, veh_props, aeb_params, speed, front_se
     local rel = p - origin
     local forward = rel:dot(dir)
     local lateral = math.abs(rel:dot(right))
-    local height = rel:dot(up)
+    -- Height above the (grade-corrected) road plane through the origin, so
+    -- uphill/downhill road-surface points stay near zero at any distance.
+    local height = rel:dot(up) - forward * grade
 
     -- check forward obstacles
       if forward > 0 then
@@ -219,6 +226,20 @@ local function holdBrakes(veh, veh_props, aeb_params)
 end
 
 local function performEmergencyBraking(dt, veh, aeb_params, time_before_braking, speed)
+  -- Mirror FCM: a deliberate driver throttle/brake input cancels obstacle
+  -- braking -- unless the Autopilot (AI) is the source of that input.
+  if not autopilot_mode_active_angelo234 and (input_throttle_angelo234 > 0.5 or input_brake_angelo234 > 0.3) then
+    if system_state == "braking" then
+      veh:queueLuaCommand("electrics.values.brakeOverride = nil")
+      veh:queueLuaCommand("electrics.values.throttleOverride = nil")
+      veh:queueLuaCommand("input.event('brake', 0, 1)")
+      veh:queueLuaCommand("input.event('parkingbrake', 0, 2)")
+      system_state = "ready"
+      aeb_clear_timer = 0
+    end
+    return
+  end
+
   if system_state == "braking" and speed < aeb_params.brake_till_stop_speed then
     veh:queueLuaCommand("electrics.values.throttleOverride = 0")
     veh:queueLuaCommand("input.event('throttle', 0, 1)")
@@ -271,10 +292,11 @@ local function update(dt, veh, system_params, aeb_params, beeper_params, front_s
 
   local distance, side_clearance = frontObstacleDistance(veh, veh_props, aeb_params, forward_speed, front_sensors, use_lidar)
 
-  local side_threshold = aeb_params.side_clearance_threshold or 0.3
-  if side_clearance and side_clearance < side_threshold then
-    distance = distance and math.min(distance, side_clearance) or side_clearance
-  end
+  -- Side proximity alone must not trigger emergency braking: turning past
+  -- roadside objects (guardrails, parked cars, signs) legitimately brings
+  -- the clearance within a few decimeters. side_clearance is still computed
+  -- by frontObstacleDistance for reporting, but only a forward-path
+  -- obstacle brakes the car.
 
   if not distance then
     if system_state == "braking" then

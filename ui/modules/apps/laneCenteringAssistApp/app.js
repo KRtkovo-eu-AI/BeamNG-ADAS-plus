@@ -946,9 +946,23 @@ angular.module('beamng.apps')
         })
       }
 
-      var interval = setInterval(update, 100)
+      // Only poll once the extension actually exposes the getter: calling a
+      // missing field from Lua spams FATAL errors several times per second
+      // (e.g. when the original Angelo234 mod's extension wins the name).
+      var interval = null
+      var probeTimer = setInterval(function () {
+        bngApi.engineLua('(extensions.driver_assistance_angelo234 or {}).getLaneCenteringData ~= nil', function (present) {
+          if (present === true && !interval) {
+            clearInterval(probeTimer)
+            probeTimer = null
+            interval = setInterval(update, 100)
+            update()
+          }
+        })
+      }, 1000)
       $scope.$on('$destroy', function () {
-        clearInterval(interval)
+        if (probeTimer) clearInterval(probeTimer)
+        if (interval) clearInterval(interval)
         if (resizeObserver) {
           resizeObserver.disconnect()
           resizeObserver = null

@@ -13,6 +13,18 @@ veh_accs_angelo234 = {}
 
 local M = {}
 
+-- UI-facing stubs: the implementation below runs inside a pcall; if it fails
+-- partway, the UI apps polling these getters would otherwise spam FATAL
+-- "attempt to call field ... (a nil value)" errors several times per second
+-- (and the same happens if another mod's extension wins the name). The real
+-- implementations overwrite these when the extension loads cleanly.
+M.getADASStatus = function() return {} end
+M.getLaneCenteringData = function() return nil end
+M.getVirtualLidarData = function() return nil end
+M.changeACCSpeed = function() end
+M.changeACCFollowingDistance = function() end
+M.setDrivingProfile = function() end
+
 rawset(_G, 'input_throttle_angelo234', rawget(_G, 'input_throttle_angelo234') or 0)
 rawset(_G, 'input_brake_angelo234', rawget(_G, 'input_brake_angelo234') or 0)
 rawset(_G, 'input_clutch_angelo234', rawget(_G, 'input_clutch_angelo234') or 0)
@@ -407,6 +419,9 @@ local function init(player)
   parking_lines_params = system_params.rev_cam_params.parking_lines_params
 
   -- enable auto headlight system by default when the part is installed
+  -- (onUpdate also enables it lazily, in case init ran before the player
+  -- vehicle/parts existed)
+  M._auto_headlight_user_set = false
   if extra_utils.getPart("auto_headlight_angelo234") then
     auto_headlight_system_on = true
     prev_auto_headlight_system_on = false
@@ -441,7 +456,11 @@ local function registerActionsWithCore()
     toggle_auto_park = { title="Toggle Auto Park Assist", desc="Starts or aborts automatic parking", order=213, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleAutoParkAssist()", source="mod/json" },
     cycle_driving_profile = { title="Cycle Driving Profile", desc="Cycle through Comfort, Sport, Eco, Custom", order=214, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.cycleDrivingProfile()", source="mod/json" },
     toggle_overtake = { title="Toggle Overtake Assist", desc="Initiates or aborts automatic overtaking maneuver", order=215, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleOvertake()", source="mod/json" },
-  }
+    toggle_auto_headlight = { title="Toggle Auto Headlight Dimming", desc="Turns on or off Automatic Headlight Dimming", order=216, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleAutoHeadlightSystem()", source="mod/json" },
+    toggle_lca_sound = { title="Toggle Lane Centering Sound", desc="Turns the Lane Centering Assist warning/activation sounds on or off", order=217, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.toggleLaneCenteringSound()", source="mod/json" },
+    inc_autopilot_speed = { title="Autopilot Speed +", desc="Raises the Autopilot target speed (above the speed limit)", order=218, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.changeAutopilotSpeed(5)", source="mod/json" },
+    dec_autopilot_speed = { title="Autopilot Speed -", desc="Lowers the Autopilot target speed (0 = back to speed limit)", order=219, cat="vehicle", ctx="tlua", onDown="scripts_driver__assistance__angelo234_extension.changeAutopilotSpeed(-5)", source="mod/json" },
+}
 
   local dirty = false
   for name, def in pairs(our_actions) do
@@ -1008,6 +1027,30 @@ local function queueAutopilotRetarget(veh, target)
   veh:queueLuaCommand(string.format(autopilot_retarget_template, target))
 end
 
+-- Autopilot target-speed cap: nil maxSpeed = follow the speed limit
+-- ('legal'); a value switches the AI to 'set' mode at that speed, which may
+-- exceed the limit (requested on the forum). Stored on autopilot_state to
+-- avoid new chunk locals (200-local limit).
+autopilot_state.speed_template = [[
+    if ai then
+      ai.setSpeedMode(%q)
+      if %f > 0 then ai.setSpeed(%f) end
+    end
+  ]]
+
+autopilot_state.applySpeed = function(veh)
+  if not veh then return end
+  local mode = autopilot_state.maxSpeed and 'set' or 'legal'
+  local speed = autopilot_state.maxSpeed or 0
+  if autopilot_state.appliedSpeedMode == mode
+    and math.abs((autopilot_state.appliedSpeed or 0) - speed) <= 0.01 then
+    return
+  end
+  veh:queueLuaCommand(string.format(autopilot_state.speed_template, mode, speed, speed))
+  autopilot_state.appliedSpeedMode = mode
+  autopilot_state.appliedSpeed = speed
+end
+
 local function autopilotEngage(target, announce)
   local veh = be:getPlayerVehicle(0)
   if not veh then return false end
@@ -1059,6 +1102,28 @@ autopilot_state.refresh = function(dt, veh)
     autopilot_state.disengage("Autopilot disengaged: unable to resolve route")
     return
   end
+
+  -- Safety net: the game AI plans a sustained reverse when it feels blocked
+  -- (e.g. AEB holding the car against queued traffic while the AI keeps
+  -- throttling towards its target). Autopilot must never reverse
+  -- indefinitely, so disengage instead.
+  local props = extra_utils.getVehicleProperties(veh)
+  local fwdSpeed = (props and props.velocity and props.dir) and props.velocity:dot(props.dir) or 0
+  if fwdSpeed < -1 then
+    autopilot_state.reverseTimer = (autopilot_state.reverseTimer or 0) + (dt or 0)
+    if autopilot_state.reverseTimer > 3 then
+      autopilot_state.reverseTimer = 0
+      autopilot_state.disengage("Autopilot disengaged: vehicle reversing (blocked)")
+      return
+    end
+  else
+    autopilot_state.reverseTimer = 0
+  end
+
+  if autopilot_state.applySpeed then
+    autopilot_state.applySpeed(veh)
+  end
+
   if target ~= autopilot_current_target then
     queueAutopilotRetarget(veh, target)
     autopilot_current_target = target
@@ -1097,20 +1162,62 @@ local function toggleAutopilotSystem()
   end
 end
 
-local function toggleAutoHeadlightSystem()
+local function toggleAutoHeadlightSystem(on)
   if not extra_utils.getPart("auto_headlight_angelo234") then return end
 
-  auto_headlight_system_on = not auto_headlight_system_on
-
-  local msg = nil
-
-  if auto_headlight_system_on then
-    msg = "ON"
+  -- An explicit boolean sets the state (toggleAutoHeadlightSystem(true/false)
+  -- from the console, as documented on the forum); no argument flips it.
+  -- (Previously the argument was ignored and the value always flipped, so
+  -- toggleAutoHeadlightSystem(false) turned an already-on system off.)
+  if type(on) == "boolean" then
+    auto_headlight_system_on = on
   else
-    msg = "OFF"
+    auto_headlight_system_on = not auto_headlight_system_on
   end
+  M._auto_headlight_user_set = true
+
+  local msg = auto_headlight_system_on and "ON" or "OFF"
 
   ui_message("Auto Headlight Dimming switched " .. msg)
+end
+
+-- Lane Centering Assist chimes on/off (warning + activation sounds).
+M.toggleLaneCenteringSound = function()
+  if not lane_centering_system or not lane_centering_system.toggleSoundEnabled then return end
+  local on = lane_centering_system.toggleSoundEnabled()
+  ui_message("Lane Centering Assist sound switched " .. (on and "ON" or "OFF"))
+end
+
+-- Autopilot target-speed controls (see autopilot_state.applySpeed).
+M.setAutopilotMaxSpeed = function(speed)
+  if not speed or speed <= 0 then
+    autopilot_state.maxSpeed = nil
+  else
+    autopilot_state.maxSpeed = math.min(speed, 80)
+  end
+  if autopilot_system_on then
+    autopilot_state.applySpeed(be:getPlayerVehicle(0))
+  end
+end
+
+M.changeAutopilotSpeed = function(deltaKmh)
+  local veh = be:getPlayerVehicle(0)
+  local current = autopilot_state.maxSpeed
+  if not current then
+    local props = veh and extra_utils.getVehicleProperties(veh)
+    current = props and props.speed or 0
+  end
+  local nextSpeed = current + (deltaKmh or 0) / 3.6
+  if nextSpeed <= 0.5 then
+    autopilot_state.maxSpeed = nil
+    ui_message("Autopilot speed: back to speed limit")
+  else
+    autopilot_state.maxSpeed = math.min(nextSpeed, 80)
+    ui_message(string.format("Autopilot speed set to %.0f km/h", autopilot_state.maxSpeed * 3.6))
+  end
+  if autopilot_system_on and veh then
+    autopilot_state.applySpeed(veh)
+  end
 end
 
 local function setACCSystemOn(on)
@@ -2128,6 +2235,13 @@ local function onUpdate(dt)
   if not be:getEnabled() or not system_params then return end
 
   local veh_props = extra_utils.getVehicleProperties(my_veh)
+  -- Default-on must not depend on init() timing (extension load can run
+  -- before the player vehicle and its parts exist): enable lazily until
+  -- the user explicitly toggles the system off.
+  if not M._auto_headlight_user_set and not auto_headlight_system_on
+    and extra_utils.getPart("auto_headlight_angelo234") then
+    auto_headlight_system_on = true
+  end
   local need_front_sensors = extra_utils.getPart("acc_angelo234")
     or extra_utils.getPart("forward_collision_mitigation_angelo234")
     or extra_utils.getPart("obstacle_collision_mitigation_angelo234")

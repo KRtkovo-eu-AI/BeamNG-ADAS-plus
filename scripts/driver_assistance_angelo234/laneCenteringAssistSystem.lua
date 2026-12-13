@@ -86,6 +86,7 @@ local double_chime_pending = 0
 local double_chime_timer = 0
 
 local function queueDoubleChime()
+  if not lane_state.sound_enabled then return end
   if double_chime_pending <= 0 then
     double_chime_timer = 0
   end
@@ -93,6 +94,11 @@ local function queueDoubleChime()
 end
 
 local function updateDoubleChime(dt)
+  if not lane_state.sound_enabled then
+    double_chime_pending = 0
+    double_chime_timer = 0
+    return
+  end
   if double_chime_pending <= 0 then return end
   double_chime_timer = double_chime_timer - (dt or 0)
   if double_chime_timer > 0 then return end
@@ -130,7 +136,9 @@ local lane_state = {
   signal_override_direction = 0,
   signal_suppression_cooldown = 0,
   signal_override_blocked = false,
-  held_path_progress = 0
+  held_path_progress = 0,
+  sound_enabled = true,
+  warning_cooldown = 0
 }
 
 local AI_ROUTE_REQUEST_INTERVAL = 0.8
@@ -3079,14 +3087,19 @@ local function update(dt, veh, system_params, enabled)
 
   if lane_model then
     local half_width = (lane_model.width or 0) * 0.5
+    lane_state.warning_cooldown = math.max(0, (lane_state.warning_cooldown or 0) - (dt_value or 0))
     if half_width > 0 then
       local warn_zone = (params.warning_ratio or 0.8) * half_width
       local abs_offset = abs(lane_model.offset.error or 0)
       if abs_offset > warn_zone and abs_offset <= half_width then
         assist_info.warning = true
-        if not warning_played then
+        -- Only beep while the assist is actually steering, only if sound is
+        -- enabled, and at most once per cooldown window: hovering at the
+        -- warn-zone boundary otherwise re-triggers the tone constantly.
+        if not warning_played and status.active and lane_state.sound_enabled and lane_state.warning_cooldown <= 0 then
           Engine.Audio.playOnce('AudioGui', 'art/sound/proximity_tone_50ms_moderate.wav')
           warning_played = true
+          lane_state.warning_cooldown = 1.5
         end
       else
         assist_info.warning = false
@@ -3166,6 +3179,25 @@ end
 
 M.getRoadEdges = function()
   return lane_state.road_edges
+end
+
+-- Lane Centering Assist sounds (activation/warning chimes). Toggled from the
+-- extension (action/console); disabling also drops already-queued chimes.
+M.setSoundEnabled = function(on)
+  lane_state.sound_enabled = on and true or false
+  if not lane_state.sound_enabled then
+    double_chime_pending = 0
+    double_chime_timer = 0
+  end
+end
+
+M.isSoundEnabled = function()
+  return lane_state.sound_enabled and true or false
+end
+
+M.toggleSoundEnabled = function()
+  M.setSoundEnabled(not M.isSoundEnabled())
+  return M.isSoundEnabled()
 end
 
 return M
