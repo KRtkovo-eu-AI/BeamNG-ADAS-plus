@@ -18,7 +18,7 @@ rawset(_G, 'input_brake_angelo234', rawget(_G, 'input_brake_angelo234') or 0)
 rawset(_G, 'input_clutch_angelo234', rawget(_G, 'input_clutch_angelo234') or 0)
 rawset(_G, 'input_parkingbrake_angelo234', rawget(_G, 'input_parkingbrake_angelo234') or 0)
 rawset(_G, 'angular_speed_angelo234', rawget(_G, 'angular_speed_angelo234') or 0)
-rawset(_G, 'rotation_angelo234', rawget(_G, 'rotation_angelo234') or vec3(0, 0, 0))
+rawset(_G, 'rotation_angelo234', rawget(_G, 'rotation_angelo234') or (vec3 and vec3(0, 0, 0) or { x = 0, y = 0, z = 0 }))
 
 -- Expose the extension instance through the legacy global name that other
 -- driver assistance modules expect. Some modules (such as the forward
@@ -41,6 +41,8 @@ local initOk, initErr = pcall(function()
 -- After loading, each module is cached in package.loaded so that internal
 -- require() calls from sub-modules find them without hitting the filesystem.
 local function loadModule(name)
+    local loaded = package.loaded['scripts/driver_assistance_angelo234/' .. name]
+    if loaded ~= nil then return loaded end
     local modPath = 'scripts/driver_assistance_angelo234/' .. name .. '.lua'
     local chunk, loadErr = loadfile(modPath)
     if not chunk then
