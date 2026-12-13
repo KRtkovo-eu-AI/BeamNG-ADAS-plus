@@ -64,8 +64,8 @@ local function getNearbyVehicles(dt, my_veh_props, max_dist, in_front)
           + (ocz - my_veh_props.center_pos.z) * my_veh_props.dir.z) > 0
 
         if front_dist < max_dist and in_front_vehicle and in_front then
-          local finv = front_dist > 1e-9 and 1 / front_dist or 0
-          local ray_cast_dist = castRayStatic(my_veh_props.front_pos, vec3(fdx * finv, fdy * finv, fdz * finv), max_dist)
+          -- Built from vec arithmetic (no vec3() constructor) as before.
+          local ray_cast_dist = castRayStatic(my_veh_props.front_pos, (other_veh_props.center_pos - my_veh_props.front_pos):normalized(), max_dist)
 
           --Freepath to vehicle?
           if ray_cast_dist > front_dist then
@@ -84,8 +84,7 @@ local function getNearbyVehicles(dt, my_veh_props, max_dist, in_front)
 
           --If front distance is larger than rear distance, then vehicle is in rear
         elseif rear_dist < max_dist and not in_front_vehicle and not in_front then
-          local rinv = rear_dist > 1e-9 and 1 / rear_dist or 0
-          local ray_cast_dist = castRayStatic(my_veh_props.rear_pos, vec3(rdx * rinv, rdy * rinv, rdz * rinv), max_dist)
+          local ray_cast_dist = castRayStatic(my_veh_props.rear_pos, (other_veh_props.center_pos - my_veh_props.rear_pos):normalized(), max_dist)
 
           --Freepath to vehicle?
           if ray_cast_dist > rear_dist then
