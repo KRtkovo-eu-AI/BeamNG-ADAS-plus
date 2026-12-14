@@ -1,9 +1,9 @@
 # Advanced Driver Assistance Systems Plus (ADAS+) for BeamNG
 
-**Version:** 2.03  
+**Version:** 3.00  
 **Author:** KRtekTM, angelo234, Henner4746  
 **First Release:** March 31, 2021  
-**Last Update:** December 13, 2026  
+**Last Update:** December 14, 2026  
 
 ---
 
@@ -58,7 +58,7 @@ _(warning: LiDAR, Lane Centering Assist, Obstacle Collision Assist and Autopilot
   Tracks lane geometry and AI navigation data to blend steering corrections, warns as you drift toward the edge of the lane and chimes when the assist arms or disengages (sounds can be turned off, see Controls).
 
 - **Autopilot**  
-  Hands full control to the BeamNG AI driver once a navigation destination is selected, automatically disengaging if prerequisites are no longer met or if Lane Centering Assist is active. Target speed can be raised above the speed limit with the Autopilot Speed bindings.
+  Hands full control to the BeamNG AI driver once a navigation destination is selected, automatically disengaging if prerequisites are no longer met or if Lane Centering Assist is active. Target speed can be raised above the speed limit with the Autopilot Speed bindings. It uses the turn signals at intersections, avoids other traffic, stops at red lights and stop signs (where the map provides signals), adapts its speed in rain, snow and fog, and finishes at the final waypoint of the navigation route with a “route done” announcement, as the base AI does.
 
 ---
 
@@ -109,6 +109,10 @@ Lane Centering Assist relies on the dedicated sensor pack and AI lane data. When
 
 Autopilot piggybacks on BeamNG’s navigation AI: once the hardware slot is installed and a destination is marked on the map, toggling the system hands full control to the AI driver. The module keeps the AI retargeted as the route updates and automatically disengages if the destination is cleared, the route cannot be resolved, the hardware is removed or Lane Centering Assist is active. By default the AI follows the road speed limit; the **Autopilot Speed + / −** bindings (default: `Numpad 2` / `Numpad 4`) raise/lower its target speed (lowering to the minimum returns to speed-limit mode), also available from the console as `extensions.driver_assistance_angelo234.changeAutopilotSpeed(deltaKmh)` or `setAutopilotMaxSpeed(speedMs)`.
 
+On top of the base AI driver, the mod supervises the trip: it turns the indicators on well before intersections where the planned route turns and before planned lane changes (driving more cautiously during lane changes, especially when the target lane is occupied alongside), enables traffic avoidance so the car slows and steers around other vehicles, watches the map's traffic signals — including the segments ahead along the route — and stops at red lights / stop signs (slowing for yield signs), and adapts speed and AI aggression to the weather (rain, snow/ice and fog lower the target speed; low beams are switched on automatically). The Autopilot Vision app draws the curved selected route, the currently seen traffic signal with its lit lamp, the recognized speed-limit sign, and LiDAR-detected obstacles/other vehicles, Tesla-style. It also follows the navigation route's legal direction (waypoint list starting ahead of the vehicle), refuses to engage while facing opposite to the route, and disengages if the car ever ends up driving against the planned route — Autopilot never sets off the wrong way. When it reaches the final waypoint of the route it stops and disengages with an “Autopilot: route done” announcement.
+
+**Auto Park Assist (parallel parking):** cruise slowly (under ~20 km/h) alongside a row of parked cars and toggle the assist (`Numpad 6`). The system scans the stationary vehicles, finds a gap between two parked cars at least ~1.6 m longer than your car, drives to the staging point next to the gap and then reverses in along a closed-loop S-curve, centring the car in the gap. Hazards flash during the manoeuvre; steering the wheel yourself aborts it and returns control to you.
+
 ---
 
 ## Usage Instructions
@@ -148,7 +152,7 @@ Autopilot piggybacks on BeamNG’s navigation AI: once the hardware slot is inst
      - Requires the dedicated lane sensor part. Toggle the assist via the Vehicle control binding (default: `Numpad +`)—once armed it engages automatically when lane data and speed criteria are met, and it disengages if you steer past the lane edge or leave the road. The activation/warning sounds can be turned off separately (default: `Numpad 1`).
 
    - Autopilot:
-     - Requires a navigation target on the world map and the Autopilot hardware slot. Activate it with the Vehicle control binding (default: `Numpad 0`); the system relinquishes control automatically if the destination is cleared or Lane Centering Assist is active. Adjust its target speed with `Numpad 2` / `Numpad 4` (lowering to the minimum returns to following the speed limit).
+     - Requires a navigation target on the world map and the Autopilot hardware slot. Activate it with the Vehicle control binding (default: `Numpad 0`); the system relinquishes control automatically if the destination is cleared or Lane Centering Assist is active. Adjust its target speed with `Numpad 2` / `Numpad 4` (lowering to the minimum returns to following the speed limit). The car signals turns, avoids traffic, stops at red lights/stop signs where present, slows down in rain/snow/fog and drives all the way to the marked destination point.
 
    - Virtual LiDAR:
      - Install either the 12-phase LFO LiDAR or the Airborne Survey LiDAR in the Driver Assistance System Plus slot—only one pod can be active at a time, and the debug viewer/exporter automatically follows the installed hardware.
@@ -218,15 +222,19 @@ Autopilot piggybacks on BeamNG’s navigation AI: once the hardware slot is inst
 - Introduced Self-driving system: LiDAR, Obstacle Collision System, Lane Centering Assist, Autopilot
 - **KRtekTM's ADAS+ mode v2.02** - July 1, 2026
 - Performance improvements: strongly reduced per-frame Lua garbage and Vehicle-Lua ↔ Game-Engine-Lua traffic (per-frame vehicle-property caching, single combined electrics/input transfer at the consuming systems' 60 Hz rate, hoisted bounding-box calculations)
-- **KRtekTM's ADAS+ mode v2.03** - December 13, 2026 (latest)
+- **KRtekTM's ADAS+ mode v2.03** - December 13, 2026
 - Forum-reported bug fixes: Automatic Headlight Dimming activation (working toggle + key binding), Obstacle Collision AEB detection range and false braking in turns/on inclines, Forward AEB behavior under Autopilot, optional Lane Centering Assist sounds, Autopilot target-speed control and reverse-blocking disengage; UI apps no longer spam Lua errors when the extension getter is unavailable
 - Contributions by **Henner4746** (BeamNG.Earth road-graph fixes, virtual-LiDAR scan-cost rate limiting)
+- **KRtekTM's ADAS+ mode v3.00** - December 14, 2026 (latest)
+- Autopilot: wrong-way prevention, lane-change blinkers/caution, traffic-signal handling in all states (red/yellow/green fixtures), weather adaptation, smooth ramped speed control, intersection-deadlock recovery (creep around, reverse to free space, detour reroute), Tesla-style vision (full road network + LiDAR walls)
+- Lane Centering Assist now actually applies its PID steering as a bounded correction on top of the AI steering (previously computed only for the debug UI), runs as a subsystem under Autopilot (toggle during Autopilot switches the subsystem), and its LiDAR lane sensor is rate-limited/time-smoothed and works where road-graph nodes are missing; held lane data extrapolates along curve curvature
+- Automatic parallel parking assistant (scan -> position -> reverse arc, with debug app) and live reverse-camera frame in the Reverse Camera app
 
 ---
 
 ## License & Credits
 
-- Mod created by **KRtekTM** (with contributions by **Henner4746**, including BeamNG.Earth road-graph fixes and virtual-LiDAR scan-cost rate limiting), extended version based on original code of **angelo234**.  
+- Mod created by **KRtekTM** (with contributions by **Henner4746**, including BeamNG.Earth road-graph fixes and virtual-LiDAR scan-cost rate limiting), extended version based on original code of **angelo234**. The integrated reverse-camera and surround-view camera logic (adasReverseCam / adasTopCam extensions and their apps) is adapted from **kangkang's** "Backup Camera App" and "Surround View Camera" mods by [kangkang](https://www.beamng.com/resources/authors/kangkang.844165/) (BeamNG resources 40324/40325), used with attribution.  
 - Beta testers of the original mod: nick12345, ShaunJunior2006112, atomcrash07, crashitall.  
 - If you use or modify this mod, please retain credit to the original author.  
 

@@ -11,3 +11,12 @@ if setExtensionUnloadMode then
 end
 
 extensions.load('scripts/driver_assistance_angelo234/extension')
+
+-- Integrated camera views (adapted from kangkang's Backup Camera App and
+-- Surround View Camera mods -- see attribution headers in those files).
+if setExtensionUnloadMode then
+  setExtensionUnloadMode('adasTopCam', 'manual')
+  setExtensionUnloadMode('adasReverseCam', 'manual')
+end
+pcall(function() extensions.load('adasTopCam') end)
+pcall(function() extensions.load('adasReverseCam') end)

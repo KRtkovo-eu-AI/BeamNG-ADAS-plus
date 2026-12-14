@@ -59,6 +59,12 @@ local function blendDirection(base, target, weight)
   return vec3(fused.x / fused_len, fused.y / fused_len, 0)
 end
 
+local function rotateVec2(x, y, ang)
+  local c = math.cos(ang)
+  local s = math.sin(ang)
+  return x * c - y * s, x * s + y * c
+end
+
 local computeAverageCurvature
 local computePathLength
 
@@ -146,6 +152,21 @@ lane_state = {
   sound_enabled = true,
   warning_cooldown = 0
 }
+
+local function rateLimitLaneSteering(target, dt, params, releasing)
+  target = tonumber(target) or 0
+  if target ~= target then target = 0 end
+  local previous = lane_state.steer_output or 0
+  local rate = releasing and (params.steer_release_rate or 0.75)
+    or (params.steer_output_rate or 0.32)
+  rate = clamp(rate, 0.05, 1.5)
+  local step = rate * clamp(dt or 0, 0, 0.1)
+  local delta = target - previous
+  if delta > step then delta = step elseif delta < -step then delta = -step end
+  local hardLimit = clamp(params.steer_hard_limit or 0.09, 0.01, 0.12)
+  lane_state.steer_output = clamp(previous + delta, -hardLimit, hardLimit)
+  return lane_state.steer_output
+end
 
 local AI_ROUTE_REQUEST_INTERVAL = 0.8
 local AI_ROUTE_REQUEST_COMMAND = [[
@@ -461,64 +482,6 @@ local function buildWorldBoundaries(samples, normals, half_width)
   return left_world, right_world
 end
 
-local function findNearestSampleIndex(samples)
-  if not samples then return nil end
-  local best_idx = nil
-  local best_dist = huge
-  for i = 1, #samples do
-    local sample = samples[i]
-    if sample and type(sample.y) == "number" then
-      local dist = abs(sample.y)
-      if dist < best_dist then
-        best_dist = dist
-        best_idx = i
-      end
-    end
-  end
-  return best_idx
-end
-
-local function buildLaneOffsetsFromGeometry(path, offsets)
-  if not path or not offsets or #offsets == 0 then return offsets end
-
-  local center = path.center
-  local left = path.left
-  local right = path.right
-  if not center or not left or not right then return offsets end
-
-  local idx = findNearestSampleIndex(center) or 1
-  local center_pt = center[idx]
-  local left_pt = left[idx]
-  local right_pt = right[idx]
-
-  if not center_pt or not left_pt or not right_pt then return offsets end
-  if type(center_pt.x) ~= "number" or type(left_pt.x) ~= "number" or type(right_pt.x) ~= "number" then
-    return offsets
-  end
-
-  local center_x = center_pt.x
-  local road_left = left_pt.x - center_x
-  local road_right = right_pt.x - center_x
-  if not road_left or not road_right then return offsets end
-
-  local total_width = road_right - road_left
-  if not total_width or total_width <= 0.5 then return offsets end
-
-  local lane_count = #offsets
-  local lane_width = total_width / lane_count
-  if lane_width <= 0.5 or lane_width > 7.5 then
-    return offsets
-  end
-
-  local refined = {}
-  local start = road_left + lane_width * 0.5
-  for i = 1, lane_count do
-    refined[i] = start + lane_width * (i - 1)
-  end
-
-  return refined, lane_width, {left = road_left, right = road_right, width = total_width}
-end
-
 local function smoothLaneOffsets(prev, current, smoothing)
   if not current then return prev end
   if not prev or #prev ~= #current then return current end
@@ -567,6 +530,20 @@ local function computeLaneBoundsFromOffsets(offsets, lane_width, road_edges)
     right = max_edge,
     width = max_edge - min_edge
   }
+end
+
+local function buildLaneLayout(offsets, lane_width, previous, smoothing)
+  if not offsets or #offsets == 0 then return nil, nil end
+  local values = {}
+  for _, offset in ipairs(offsets) do
+    if type(offset) == "number" then values[#values + 1] = offset end
+  end
+  if #values == 0 then return nil, nil end
+  if previous and #previous == #values then
+    values = smoothLaneOffsets(previous, values, smoothing)
+  end
+  table.sort(values)
+  return values, computeLaneBoundsFromOffsets(values, lane_width)
 end
 
 local function computeRoadDistanceFromModel(lane_model)
@@ -825,14 +802,33 @@ local function maintainLaneModel(last_model, veh_props, params, dt, hold_time)
       if not step or step <= 0 then step = params.segment_length_hint or 5 end
       if step < 1 then step = 1 end
       local count = ceil(needed / step)
+      -- Bend the extension along the held path's last curvature instead of
+      -- going straight: when graph nodes drop out mid-curve, a straight
+      -- extrapolation leaves the road within a second or two.
+      local bendAngle = 0
+      if #center_world >= 3 then
+        local pA = center_world[#center_world - 2]
+        local pB = prev_point
+        local d1 = extra_utils.toNormXYVec(pB - pA)
+        local segLen1 = (pB - pA):length()
+        if d1:length() > 1e-6 and segLen1 > 1e-6 then
+          local turn = (math.atan2 or math.atan)(
+            d1.x * extend_dir.y - d1.y * extend_dir.x,
+            d1.x * extend_dir.x + d1.y * extend_dir.y)
+          bendAngle = clamp(turn * (step / segLen1), -0.03, 0.03)
+        end
+      end
+      local curDirX, curDirY = extend_dir.x, extend_dir.y
+      local accX, accY, accZ = last_point.x, last_point.y, last_point.z
       for i = 1, count do
-        local new_point = vec3(
-          last_point.x + extend_dir.x * step * i,
-          last_point.y + extend_dir.y * step * i,
-          last_point.z + extend_dir.z * step * i
-        )
-        center_world[#center_world + 1] = new_point
-        normals[#normals + 1] = vec3(extend_dir.y, -extend_dir.x, 0)
+        if bendAngle ~= 0 then
+          curDirX, curDirY = rotateVec2(curDirX, curDirY, bendAngle)
+        end
+        accX = accX + curDirX * step
+        accY = accY + curDirY * step
+        accZ = accZ + extend_dir.z * step
+        center_world[#center_world + 1] = vec3(accX, accY, accZ)
+        normals[#normals + 1] = vec3(curDirY, -curDirX, 0)
       end
       total_length = total_length + step * count
       remaining = remaining + step * count
@@ -1305,15 +1301,15 @@ local function selectStraightThroughNeighbor(initial_wps, veh_props, params)
 
   local params_table = params or {}
   local min_align = params_table.prefer_straight_min_align or 0
+  -- Lane Centering is not a route planner. Do not accept a side road at a
+  -- junction just because it is the only open continuation; the assist will
+  -- release steering if a clearly straight continuation is unavailable.
+  local hardStraightAlign = clamp(params_table.lane_branch_min_alignment or 0.82, 0.75, 0.98)
+  min_align = max(clamp(min_align, -1, 1), hardStraightAlign)
   local gate_penalty = params_table.prefer_straight_gate_penalty or 0
   local fallback_align = params_table.prefer_straight_fallback_align
-  if fallback_align == nil then
-    fallback_align = min_align
-    if fallback_align > 0 then
-      fallback_align = fallback_align * 0.5
-    end
-  end
-  fallback_align = clamp(fallback_align, -1, 1)
+  if fallback_align == nil then fallback_align = hardStraightAlign end
+  fallback_align = max(clamp(fallback_align, -1, 1), hardStraightAlign)
   local score_margin = params_table.prefer_straight_score_margin or 0.15
   if score_margin < 0 then score_margin = 0 end
 
@@ -1391,8 +1387,12 @@ local function selectStraightThroughNeighbor(initial_wps, veh_props, params)
   end
 
   if best_neighbor and best_align then
+    -- Equal/near-equal candidates make the graph iteration order observable;
+    -- do not let an arbitrary tie decide which branch Lane Centering follows.
+    local ambiguous = second_score and (best_score - second_score) < score_margin
     if best_align >= min_align then
-      return best_neighbor, best_align
+      if not ambiguous then return best_neighbor, best_align end
+      return nil
     end
 
     if best_align > 0 and best_align >= fallback_align then
@@ -1563,7 +1563,11 @@ local function buildSegmentPlan(veh_props, initial_wps, params, target_length)
     if straight_neighbor then
       state = {state_node, straight_neighbor}
     else
-      state = extra_utils.toNormXYVec(veh_props.dir)
+      -- getPathTWithState(direction-vector) may choose a stochastic junction
+      -- branch. No confident straight-through edge means no LC path.
+      lane_state.unsafe_branch = true
+      lane_state.prev_path_nodes = nil
+      return nil
     end
   end
 
@@ -2046,6 +2050,60 @@ local function gatherPath(veh_props, initial_wps, desired_offset, params)
   return gatherPathLegacy(veh_props, initial_wps, desired_offset, params)
 end
 
+local function pathHasUnsafeJunctionTurn(path, params)
+  local direction = path and path.dir
+  local future = path and path.future_dir
+  local minAlignment = clamp(params.lane_branch_min_alignment or 0.82, 0.75, 0.98)
+  if direction and future then
+    local ax, ay = tonumber(direction.x) or 0, tonumber(direction.y) or 0
+    local bx, by = tonumber(future.x) or 0, tonumber(future.y) or 0
+    local al, bl = sqrt(ax * ax + ay * ay), sqrt(bx * bx + by * by)
+    if al > 1e-6 and bl > 1e-6
+      and ((ax * bx + ay * by) / (al * bl)) < minAlignment then
+      return true
+    end
+  end
+
+  -- The end-to-end future tangent can hide a branch that starts farther than
+  -- the normal 18 m heading sample. Inspect the actual near path in order and
+  -- reject a sharp turn anywhere inside the controlled lookahead instead.
+  local samples = path and path.center
+  if not samples or #samples < 3 then return false end
+  local nearest, nearestSq = 1, huge
+  for i = 1, #samples do
+    local p = samples[i]
+    local x, y = p and tonumber(p.x), p and tonumber(p.y)
+    if x and y then
+      local d2 = x * x + y * y
+      if d2 < nearestSq then nearest, nearestSq = i, d2 end
+    end
+  end
+  if nearest >= #samples then nearest = #samples - 1 end
+  local first, second = samples[nearest], samples[nearest + 1]
+  if not first or not second then return false end
+  local baseX = (tonumber(second.x) or 0) - (tonumber(first.x) or 0)
+  local baseY = (tonumber(second.y) or 0) - (tonumber(first.y) or 0)
+  local baseLen = sqrt(baseX * baseX + baseY * baseY)
+  if baseLen < 1e-6 then return false end
+  baseX, baseY = baseX / baseLen, baseY / baseLen
+  local checkDistance = clamp(params.lane_branch_check_distance or 36, 10, 100)
+  local walked = 0
+  for i = nearest + 1, #samples do
+    local a, b = samples[i - 1], samples[i]
+    if a and b then
+      local dx = (tonumber(b.x) or 0) - (tonumber(a.x) or 0)
+      local dy = (tonumber(b.y) or 0) - (tonumber(a.y) or 0)
+      local len = sqrt(dx * dx + dy * dy)
+      if len > 1e-6 then
+        if (dx * baseX + dy * baseY) / len < minAlignment then return true end
+        walked = walked + len
+        if walked >= checkDistance then break end
+      end
+    end
+  end
+  return false
+end
+
 local function computeLaneModel(veh_props, params, sensor_data)
   if not veh_props then return nil end
 
@@ -2144,6 +2202,19 @@ local function computeLaneModel(veh_props, params, sensor_data)
     return nil
   end
 
+  -- The waypoint graph can branch at intersections; its shortest-path helper
+  -- intentionally uses a stochastic tie-break. LC must never follow that as
+  -- a navigation decision. If the path's near-term tangent diverges beyond
+  -- the straight-through limit, release steering instead of turning.
+  if pathHasUnsafeJunctionTurn(path, params) then
+    lane_state.unsafe_branch = true
+    lane_state.prev_path_nodes = nil
+    lane_state.desired_offset = nil
+    lane_state.lane_offsets = nil
+    lane_state.road_edges = nil
+    return nil
+  end
+
   lane_state.desired_offset = path.offset or desired_offset
   lane_state.prev_wps = path.last_wps or wps
   lane_state.lane_width = path.lane_width or lane_width
@@ -2153,26 +2224,12 @@ local function computeLaneModel(veh_props, params, sensor_data)
   local lane_offsets = nil
   local lane_bounds = nil
   if offsets and #offsets > 0 then
-    lane_offsets = {}
-    for i = 1, #offsets do
-      lane_offsets[i] = offsets[i]
-    end
-    local geometry_edges = nil
-    if path and path.center and path.left and path.right then
-      local refined, refined_width, road_edges = buildLaneOffsetsFromGeometry(path, lane_offsets)
-      if refined and #refined == #lane_offsets then
-        lane_offsets = refined
-        if refined_width and refined_width > 0 then
-          path.lane_width = refined_width
-        end
-        geometry_edges = road_edges
-      end
-    end
-    if lane_state.lane_offsets and #lane_state.lane_offsets == #lane_offsets then
-      lane_offsets = smoothLaneOffsets(lane_state.lane_offsets, lane_offsets, params.lane_offsets_smooth or 0.35)
-    end
-    table.sort(lane_offsets)
-    lane_bounds = computeLaneBoundsFromOffsets(lane_offsets, path and path.lane_width or lane_width, geometry_edges)
+    -- `path.left/right` bound only the selected lane. They are not the whole
+    -- road, so using them to rescale every lane compresses/offsets the layout
+    -- and can also overwrite the real per-lane width. Keep graph lane spacing.
+    lane_offsets, lane_bounds = buildLaneLayout(offsets,
+      path and path.lane_width or lane_width,
+      lane_state.lane_offsets, params.lane_offsets_smooth or 0.35)
     lane_state.lane_offsets = lane_offsets
     lane_state.road_edges = lane_bounds
   else
@@ -2384,7 +2441,8 @@ local function computeLaneModel(veh_props, params, sensor_data)
       orientation = orientation_sign,
       roadLeft = lane_bounds and lane_bounds.left or nil,
       roadRight = lane_bounds and lane_bounds.right or nil,
-      roadWidth = lane_bounds and lane_bounds.width or nil
+      roadWidth = lane_bounds and lane_bounds.width or nil,
+      oneWay = wps.one_way
     }
   end
 
@@ -2400,7 +2458,7 @@ local function computeLaneModel(veh_props, params, sensor_data)
 end
 
 local function buildAssistInfo(params, lane_model)
-  local steer_limit = params.steer_limit or 0.15
+  local steer_limit = min(params.steer_limit or 0.09, params.steer_hard_limit or 0.10)
   return {
     active = false,
     available = lane_model ~= nil,
@@ -2422,16 +2480,22 @@ local function buildAssistInfo(params, lane_model)
   }
 end
 
-local function update(dt, veh, system_params, enabled)
+local function update(dt, veh, system_params, enabled, opts)
+  -- opts.subsystem: running under Autopilot (enabled by the extension).
+  -- The AI is the "driver" then: no chimes, no standalone-AI activation
+  -- callbacks, no driver-override shutdown; opts.driverSteering carries
+  -- the AI's current steering so the assist delta is relative to it.
+  local subsystem = opts and opts.subsystem and true or false
   local dt_value = dt or 0
   activation_grace_timer = max(activation_grace_timer - dt_value, 0)
   updateDoubleChime(dt)
 
   local params = (system_params and system_params.lane_centering_params) or {}
-  local steer_limit = params.steer_limit or 0.15
+  local steer_limit = min(params.steer_limit or 0.09, params.steer_hard_limit or 0.10)
   local disable_threshold = params.override_threshold or 0.2
   local assist_weight_gain = params.assist_weight_gain or 4.0
   local min_active_speed = params.min_active_speed or 1.0
+  local effective_min_speed = subsystem and (params.subsystem_min_speed or 2.0) or min_active_speed
   local activation_grace_period = max(params.activation_override_grace or 1.0, 0)
 
   local prev_status = latest_data and latest_data.status or nil
@@ -2457,7 +2521,8 @@ local function update(dt, veh, system_params, enabled)
     laneDataFresh = false,
     laneDataGrace = 0,
     aiRouteConflict = false,
-    signalOverride = false
+    signalOverride = false,
+    subsystem = subsystem
   }
 
   if not installed then
@@ -2531,7 +2596,10 @@ local function update(dt, veh, system_params, enabled)
     return
   end
 
-  updateSignalOverride(dt_value, veh, params, enabled)
+  -- Indicator state is an intent/UI signal, never an instruction for lane
+  -- keeping to pick a graph branch. Autopilot owns planned turns; standalone
+  -- Lane Centering holds its current lane and safely disengages at ambiguity.
+  updateSignalOverride(dt_value, veh, params, false)
 
   local signal_override_active = lane_state.signal_override_active and true or false
   local signal_override_dir = lane_state.signal_override_direction or 0
@@ -2544,11 +2612,18 @@ local function update(dt, veh, system_params, enabled)
   if override_release < 0 then override_release = 0 end
 
   local sensor_data = nil
-  if extra_utils.getPart and extra_utils.getPart("lidar_angelo234") then
-    sensor_data = lane_sensor.sense(veh)
+  if enabled and extra_utils.getPart and extra_utils.getPart("lidar_angelo234") then
+    sensor_data = lane_sensor.sense(veh, dt_value)
   end
 
+  lane_state.unsafe_branch = false
   local lane_model_raw = computeLaneModel(veh_props, params, sensor_data)
+  if lane_state.unsafe_branch then
+    lane_state.last_lane_model = nil
+    lane_state.lane_loss_timer = (params.lane_data_grace or 0.9) + 0.01
+    lane_state.prev_path_nodes = nil
+    status.unsafeJunctionPath = true
+  end
   if signal_override_active and lane_model_raw then
     local turn_value, turn_mag = getLaneTurnState(lane_model_raw)
     local block_turn = false
@@ -2899,15 +2974,17 @@ local function update(dt, veh, system_params, enabled)
   local assist_low_speed_shutdown = false
   local offroad_shutdown = false
 
-  if previously_active and previously_enabled and enabled and forward_speed <= min_active_speed then
+  if previously_active and previously_enabled and enabled and forward_speed <= effective_min_speed then
     assist_low_speed_shutdown = true
     if not offroad then
       status.reason = "low_speed"
     end
     warning_played = false
-    queueDoubleChime()
-    if activation_handler then
-      activation_handler(false, "low_speed")
+    if not subsystem then
+      queueDoubleChime()
+      if activation_handler then
+        activation_handler(false, "low_speed")
+      end
     end
     status.enabled = false
     user_enabled = false
@@ -2918,9 +2995,11 @@ local function update(dt, veh, system_params, enabled)
     if user_enabled then
       offroad_shutdown = true
       status.reason = "off_road"
-      queueDoubleChime()
-      if activation_handler then
-        activation_handler(false, "off_road")
+      if not subsystem then
+        queueDoubleChime()
+        if activation_handler then
+          activation_handler(false, "off_road")
+        end
       end
     end
     status.enabled = false
@@ -2930,9 +3009,9 @@ local function update(dt, veh, system_params, enabled)
     status.reason = "ai_route_conflict"
     if ai_conflict_transition then
       warning_played = false
-      queueDoubleChime()
+      if not subsystem then queueDoubleChime() end
     end
-    if user_enabled then
+    if user_enabled and not subsystem then
       if activation_handler then
         activation_handler(false, "ai_route_conflict")
       end
@@ -2954,6 +3033,9 @@ local function update(dt, veh, system_params, enabled)
     driver_input = estimated
   end
   driver_input = clamp(driver_input or 0, -1, 1)
+  if subsystem and opts and type(opts.driverSteering) == "number" then
+    driver_input = clamp(opts.driverSteering, -1, 1)
+  end
   assist_info.steering.driver = driver_input
 
   if abs(driver_input) > (disable_threshold * 0.6) then
@@ -2978,7 +3060,7 @@ local function update(dt, veh, system_params, enabled)
   elseif ai_conflict_active then
     status.reason = "ai_route_conflict"
     warning_played = false
-  elseif lane_model and forward_speed <= min_active_speed then
+  elseif lane_model and forward_speed <= effective_min_speed then
     status.reason = "low_speed"
   elseif not lane_model then
     if status.reason == nil and not signal_override_active then
@@ -2988,7 +3070,7 @@ local function update(dt, veh, system_params, enabled)
 
   local ai_mode_active = rawget(_G, "lane_centering_ai_mode_active_angelo234") and true or false
   local ai_speed_control_active = rawget(_G, "lane_centering_ai_speed_control_active_angelo234") and true or false
-  local assist_ready = user_enabled and lane_model ~= nil and forward_speed > min_active_speed and not ai_conflict_active
+  local assist_ready = user_enabled and lane_model ~= nil and forward_speed > effective_min_speed and not ai_conflict_active
   local newly_active = assist_ready and not previously_active
 
   if newly_active then
@@ -3030,7 +3112,7 @@ local function update(dt, veh, system_params, enabled)
   local ignoring_driver_override = activation_grace_timer > 0
 
   local override_value = driver_axis ~= nil and clamp(driver_axis, -1, 1) or driver_input
-  if assist_ready and not ignoring_driver_override and abs(override_value) > disable_threshold then
+  if assist_ready and not subsystem and not ignoring_driver_override and abs(override_value) > disable_threshold then
     status.driverOverride = true
     status.reason = "driver_override"
     assist_ready = false
@@ -3057,6 +3139,7 @@ local function update(dt, veh, system_params, enabled)
     local raw_target = pid_out + feedforward
     local smoothed = steering_smoother:getUncapped(raw_target, dt)
     local target = clamp(smoothed, -steer_limit, steer_limit)
+    target = rateLimitLaneSteering(target, dt_value, params, false)
 
     local assist_weight = clamp(1 - abs(driver_input) * assist_weight_gain, 0, 1)
     local blended = target * assist_weight
@@ -3080,11 +3163,12 @@ local function update(dt, veh, system_params, enabled)
     status.active = true
     status.reason = nil
   else
+    rateLimitLaneSteering(0, dt_value, params, true)
     resetControllers()
     activation_grace_timer = 0
   end
 
-  if newly_active then
+  if newly_active and not subsystem then
     queueDoubleChime()
     if activation_handler then
       activation_handler(true, "speed_ready")
@@ -3158,6 +3242,10 @@ local function getRoadDistance()
 end
 
 M.update = update
+M._rotateVec2 = rotateVec2
+M._buildLaneLayout = buildLaneLayout
+M._isPathTurnSafe = function(path, params) return not pathHasUnsafeJunctionTurn(path, params or {}) end
+M._rateLimitLaneSteering = rateLimitLaneSteering
 M.getLaneData = getLaneData
 M.setActivationCallback = setActivationCallback
 M.playActivationChime = playActivationChime

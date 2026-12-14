@@ -1,19 +1,19 @@
 {
     "obstacle_collision_mitigation_angelo234": {
-        "information":{
-            "authors":"KRtekTM",
-            "name":"Self-driving Assist (experimental)",
-            "value":250,
+        "information": {
+            "authors": "KRtekTM",
+            "name": "Self-driving Assist (experimental)",
+            "value": 250
         },
-        "slotType" : "obstacle_collision_mitigation_angelo234",
-        "slots": [
-            ["type", "default", "description"],
-            ["lidar_angelo234", "lidar_angelo234", "LiDAR"],
-            ["obstacle_aeb_angelo234", "obstacle_aeb_angelo234", "Obstacle Collision AEB"],
-            ["lane_centering_assist_system_angelo234", "lane_centering_assist_system_angelo234", "Lane Centering Assist"],
-            ["autopilot_angelo234", "autopilot_angelo234", "Autopilot"],
-            ["auto_park_assist_angelo234", "auto_park_assist_angelo234", "Auto Park Assist"],
-            ["evasive_steering_angelo234", "evasive_steering_angelo234", "Evasive Steering Assist"]
-        ],
-    },
+        "slotType": "obstacle_collision_mitigation_angelo234",
+        "slots2": [
+            ["name", "allowTypes", "denyTypes", "default", "description"],
+            ["lidar_angelo234", ["lidar_angelo234"], [], "lidar_angelo234", "LiDAR"],
+            ["obstacle_aeb_angelo234", ["obstacle_aeb_angelo234"], [], "obstacle_aeb_angelo234", "Obstacle Collision AEB"],
+            ["lane_centering_assist_system_angelo234", ["lane_centering_assist_system_angelo234"], [], "lane_centering_assist_system_angelo234", "Lane Centering Assist"],
+            ["autopilot_angelo234", ["autopilot_angelo234"], [], "autopilot_angelo234", "Autopilot"],
+            ["auto_park_assist_angelo234", ["auto_park_assist_angelo234"], [], "auto_park_assist_angelo234", "Auto Park Assist"],
+            ["evasive_steering_angelo234", ["evasive_steering_angelo234"], [], "evasive_steering_angelo234", "Evasive Steering Assist"]
+        ]
+    }
 }

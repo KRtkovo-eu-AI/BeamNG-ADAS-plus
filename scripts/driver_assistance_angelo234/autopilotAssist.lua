@@ -1,0 +1,1137 @@
+-- Autopilot supervision helpers (BeamNG 0.40):
+--  * route analysis from the navigation planner; Autopilot finishes at
+--    the last *named* waypoint ("route done"), as the base AI does,
+--  * turn-signal (blinker) control from the planned route geometry,
+--  * traffic-signal handling (red/yellow/stop/yield) via GE
+--    core_trafficSignals, which the manual-mode AI does not process itself
+--    (that logic only runs in the AI's 'traffic' mode),
+--  * weather adaptation (precipitation / fog / temperature) through speed
+--    caps and AI aggression,
+--  * wrong-way prevention (heading-vs-route alignment watchdog).
+--
+-- The extension owns engaging/disengaging and the base speed mode; this
+-- module only analyses and returns a decision table (and queues blinker /
+-- aggression / lights commands on transitions). Pure helpers are exported
+-- with a leading underscore for unit tests.
+--
+-- luacheck: globals ui_message core_groundMarkers core_trafficSignals core_environment core_weather map
+
+local M = {}
+
+local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
+
+local abs = math.abs
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local huge = math.huge
+local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
+
+local function clamp(value, low, high)
+  if value < low then return low end
+  if value > high then return high end
+  return value
+end
+
+local function isNum(v) return type(v) == 'number' and v == v end
+
+-- ---------------------------------------------------------------------------
+-- Pure helpers (also used by tests)
+-- ---------------------------------------------------------------------------
+
+-- Weather classification -> speed factor / absolute cap / AI aggression.
+-- precip: numDrops from Precipitation object (0 = dry), fog: fogDensity,
+-- tempK: Kelvin, preset: core_weather preset name (may contain snow/rain).
+local function classifyWeather(precip, fog, tempK, preset)
+  local label = 'dry'
+  local factor = 1.0
+  local cap = huge
+  local aggression = 0.3
+  local presetLower = type(preset) == 'string' and preset:lower() or ''
+  local wet = (isNum(precip) and precip > 0) or presetLower:find('rain', 1, true) ~= nil
+  local snowy = presetLower:find('snow', 1, true) ~= nil
+    or (wet and isNum(tempK) and tempK <= 272.0)
+  local foggy = (isNum(fog) and fog > 0.004) or presetLower:find('fog', 1, true) ~= nil
+
+  if snowy then
+    label, factor, cap, aggression = 'snow', 0.55, 13.0, 0.22
+  elseif wet then
+    label, factor, cap, aggression = 'rain', 0.78, 22.0, 0.3
+  end
+  if foggy then
+    if label == 'dry' then
+      label, factor, cap, aggression = 'fog', 0.8, 18.0, 0.3
+    else
+      factor = min(factor, 0.75)
+      cap = min(cap, 16.0)
+      label = label .. '+fog'
+    end
+  end
+  return { label = label, factor = factor, capMs = cap, aggression = aggression }
+end
+
+-- Distance along polyline points ({x,y,z} tables or vec3-like) to each point.
+local function cumulativeDistances(points)
+  local cum = { 0 }
+  for i = 2, #points do
+    local dx = points[i].x - points[i - 1].x
+    local dy = points[i].y - points[i - 1].y
+    cum[i] = cum[i - 1] + sqrt(dx * dx + dy * dy)
+  end
+  return cum
+end
+
+-- Interpolated point at arc distance d from points[1] (d clamped to range).
+local function pointAtDistance(points, cum, d)
+  local n = #points
+  if n == 0 then return nil end
+  if n == 1 or d <= 0 then return { x = points[1].x, y = points[1].y, z = points[1].z or 0 } end
+  local total = cum[n]
+  if d >= total then local p = points[n]; return { x = p.x, y = p.y, z = p.z or 0 } end
+  for i = 2, n do
+    if cum[i] >= d then
+      local segLen = cum[i] - cum[i - 1]
+      local t = segLen > 1e-9 and (d - cum[i - 1]) / segLen or 0
+      local a, b = points[i - 1], points[i]
+      return {
+        x = a.x + (b.x - a.x) * t,
+        y = a.y + (b.y - a.y) * t,
+        z = (a.z or 0) + ((b.z or 0) - (a.z or 0)) * t,
+      }
+    end
+  end
+  local p = points[n]
+  return { x = p.x, y = p.y, z = p.z or 0 }
+end
+
+-- First significant bend ahead. Headings are compared between a point
+-- `window` metres before the bend and `window` metres after it, so a single
+-- intersection node (dense graph nodes, lane offsets) does not trigger it.
+-- Returns dir (-1 = left, +1 = right, matching electrics turnsignal sign),
+-- dist (arc distance to the bend) and the bend position, or nil.
+local function findTurn(points, cum, maxDist, window)
+  window = window or 12
+  if not points or #points < 3 then return nil end
+  local total = cum[#cum]
+  for i = 2, #points - 1 do
+    local dist = cum[i]
+    if dist > maxDist then break end
+    local before = pointAtDistance(points, cum, max(0, dist - window))
+    local after = pointAtDistance(points, cum, min(total, dist + window))
+    local hx, hy = points[i].x - before.x, points[i].y - before.y
+    local hl = sqrt(hx * hx + hy * hy)
+    local ox, oy = after.x - points[i].x, after.y - points[i].y
+    local ol = sqrt(ox * ox + oy * oy)
+    if hl < 1e-6 or ol < 1e-6 then
+      -- bend within `window` of the route start or end; use raw segments
+      hx, hy = points[i].x - points[i - 1].x, points[i].y - points[i - 1].y
+      hl = sqrt(hx * hx + hy * hy)
+      ox, oy = points[i + 1].x - points[i].x, points[i + 1].y - points[i].y
+      ol = sqrt(ox * ox + oy * oy)
+      if hl < 1e-6 or ol < 1e-6 then
+        -- skip degenerate segment
+      else
+        local cross = (hx / hl) * (oy / ol) - (hy / hl) * (ox / ol)
+        local dot = (hx / hl) * (ox / ol) + (hy / hl) * (oy / ol)
+        local angle = atan2(cross, dot)
+        if abs(angle) > 0.35 then
+          return { dir = cross > 0 and -1 or 1, dist = dist, pos = points[i], angle = angle }
+        end
+      end
+    else
+      local cross = (hx / hl) * (oy / ol) - (hy / hl) * (ox / ol)
+      local dot = (hx / hl) * (ox / ol) + (hy / hl) * (oy / ol)
+      local angle = atan2(cross, dot)
+      if abs(angle) > 0.35 then
+        return { dir = cross > 0 and -1 or 1, dist = dist, pos = points[i], angle = angle }
+      end
+    end
+  end
+  return nil
+end
+
+-- Signal decision from a traffic-signal state/action.
+-- kind: 'stop' (red), 'alert' (yellow), 'briefStop' (stop sign / flashing
+-- red), 'yield', 'slow', 'go'. stopDist: metres to the stop line ahead
+-- (negative when already past). Returns {hold, capMs, profile} where
+-- profile=true means capMs is a braking profile towards the line.
+local function signalDecision(kind, stopDist, speed)
+  if not kind or kind == 'go' or kind == 'none' then return nil end
+  if stopDist == nil or stopDist < -2 then return nil end
+  local dist = max(stopDist, 0)
+  if kind == 'stop' or kind == 'briefStop' then
+    -- Comfortable braking profile to a stop point 3 m before the line,
+    -- with a hard hold near the line (the previous gentler profile let
+    -- the car creep through red lights at walking pace).
+    local cap = sqrt(2 * 1.5 * max(dist - 3, 0))
+    local hold = dist <= 5 or cap <= 0.7
+    return { hold = hold, capMs = cap, profile = true, kind = kind }
+  elseif kind == 'alert' then
+    -- Yellow: stop comfortably if possible, otherwise proceed.
+    local brakeDist = speed * speed / (2 * 3.0) + 4
+    if dist > brakeDist then
+      local cap = sqrt(2 * 1.5 * max(dist - 3, 0))
+      return { hold = dist <= 5 or cap <= 0.7, capMs = cap, profile = true, kind = kind }
+    end
+    return nil
+  elseif kind == 'yield' then
+    if dist < 25 then return { hold = false, capMs = 2.8, profile = false, kind = kind } end
+    return nil
+  elseif kind == 'slow' then
+    if dist < 60 then return { hold = false, capMs = 8.0, profile = false, kind = kind } end
+    return nil
+  end
+  return nil
+end
+
+-- Map a controller state name / numeric action to a decision kind.
+-- Alignment of the vehicle heading with the route direction ahead:
+-- dot(heading, direction to the point `aheadDist` along the route).
+-- +1 aligned, -1 facing opposite to the planned route, 0 perpendicular.
+local function routeAlignment(headingX, headingY, egoX, egoY, points, cum, aheadDist)
+  if not points or #points < 2 then return nil end
+  local target = pointAtDistance(points, cum, min(aheadDist or 20, cum[#cum]))
+  if not target then return nil end
+  local dx, dy = target.x - egoX, target.y - egoY
+  local dl = sqrt(dx * dx + dy * dy)
+  local hl = sqrt(headingX * headingX + headingY * headingY)
+  if dl < 1e-6 or hl < 1e-6 then return nil end
+  return (dx / dl) * (headingX / hl) + (dy / dl) * (headingY / hl)
+end
+
+-- Speed cap while a lane change is planned/active (pure): modest slowing
+-- for a normal lane change, much slower when the target lane is occupied
+-- alongside (slowing also postpones the AI's lane-change commit point,
+-- which is speed-dependent, until the lane is clearer).
+local function laneChangeCap(dist, blocked)
+  if blocked then
+    if dist == nil or dist < 60 then return 2.5 end
+    if dist < 130 then return 5.0 end
+    return nil
+  end
+  if dist ~= nil and dist < 130 then return 11.0 end
+  return nil
+end
+
+-- Wrong-way watchdog step (pure): accumulate while clearly facing against
+-- the route at speed; triggers after ~1.2 s sustained.
+local function wrongWayStep(timer, alignment, speed, dt)
+  if alignment ~= nil and alignment < -0.35 and (speed or 0) > 2 then
+    timer = (timer or 0) + (dt or 0)
+  else
+    timer = 0
+  end
+  return timer, timer >= 1.2
+end
+
+-- Actual indicator state from electrics values (pure): -1 left, +1 right,
+-- 0 off, 'hazard' when both sides are on (leave hazards alone), nil when
+-- the values carry no usable indicator information.
+local function actualBlinkerDir(ev)
+  if type(ev) ~= 'table' then return nil end
+  local left = ev.signal_left_input == true or ev.signal_left_input == 1
+  local right = ev.signal_right_input == true or ev.signal_right_input == 1
+  if left and right then return 'hazard' end
+  if left then return -1 end
+  if right then return 1 end
+  if ev.signal_left_input == nil and ev.signal_right_input == nil then
+    local ts = tonumber(ev.turnsignal)
+    if ts == nil then return nil end
+    if ts < 0 then return -1 end
+    if ts > 0 then return 1 end
+    return 0
+  end
+  return 0
+end
+
+-- Graduated response while Autopilot is stopped mid-route with no signal
+-- hold (e.g. waiting to turn left across an oncoming vehicle that is also
+-- stuck turning): wait briefly, creep around the blocker, reverse a
+-- little to free space, reroute, and finally give up to the driver.
+local function stuckPhaseFor(timer)
+  timer = timer or 0
+  if timer < 4 then return 'none' end
+  if timer < 7 then return 'wait' end
+  if timer < 12 then return 'nudge' end
+  if timer < 15 then return 'reverse' end
+  if timer < 22 then return 'reroute' end
+  return 'giveup'
+end
+
+-- Rate-limited speed target (pure): ramp towards target with bounded
+-- acceleration/braking so supervision caps do not jerk the car between
+-- brake and throttle.
+local function rampSpeed(current, target, dt, accel, decel)
+  if current == nil then return target end
+  dt = clamp(dt or 0, 0, 0.5)
+  local diff = target - current
+  local maxUp = (accel or 1.2) * dt
+  local maxDown = (decel or 2.5) * dt
+  if diff > maxUp then diff = maxUp elseif diff < -maxDown then diff = -maxDown end
+  return current + diff
+end
+
+local function signalKindFromState(stateName, action)
+  if type(stateName) == 'string' and stateName ~= '' and stateName ~= 'none' then
+    if stateName:find('red', 1, true) and not stateName:find('Flashing', 1, true) then return 'stop' end
+    if stateName:find('Flashing', 1, true) and stateName:find('red', 1, true) then return 'briefStop' end
+    if stateName:find('yellow', 1, true) or stateName:find('Yellow', 1, true) then return 'alert' end
+    if stateName:find('green', 1, true) then return 'go' end
+    if stateName:find('Stop', 1, true) or stateName:find('stop', 1, true) then return 'briefStop' end
+    if stateName:find('Slow', 1, true) or stateName:find('slow', 1, true) then return 'slow' end
+  end
+  local a = tonumber(action) or 0
+  if a == 2 then return 'stop' end
+  if a == 3 then return 'briefStop' end
+  if a == 4 then return 'yield' end
+  if a == 5 then return 'slow' end
+  if a == 1 then return 'alert' end
+  return 'go'
+end
+
+-- Lane-centering steering correction to apply on top of the AI steering
+-- (pure): pass the LC assist delta through, but suppress it while
+-- Autopilot is turning at an intersection, changing lanes, or creeping
+-- around a blocker -- the LC path (straight-through preference) would
+-- fight those manoeuvres. Bounded to the LC steer limit.
+local function lcCorrectionFor(decision, appliedDelta, steerLimit)
+  if type(appliedDelta) ~= 'number' or appliedDelta ~= appliedDelta then return 0 end
+  if decision then
+    if decision.turnDir and decision.turnDir ~= 0 then return 0 end
+    if decision.laneChange then return 0 end
+    if decision.stuckPhase == 'nudge' then return 0 end
+  end
+  local limit = steerLimit or 0.15
+  return clamp(appliedDelta, -limit, limit)
+end
+
+-- BeamNG's AI uses currentRoute.laneChanges[1].side for both the lateral
+-- maneuver and its own indicator (ai.lua: side<0 toggles left, side>0 right).
+-- Keep that sign unchanged; a velocity-derived correction can be stale or
+-- transient and must not make Autopilot fight the AI's own lane-change lamp.
+-- A zero side is BeamNG's "cancelled/no change" marker, not a right change.
+local function laneChangeDir(side)
+  side = tonumber(side)
+  if not side or side == 0 then return nil end
+  return side < 0 and -1 or 1
+end
+
+local function laneChangeSignalOwnedByAI(laneChange)
+  return type(laneChange) == 'table' and laneChangeDir(laneChange.side) ~= nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Runtime state
+-- ---------------------------------------------------------------------------
+
+local S = {
+  timer = 0,
+  blinker = 0,          -- currently commanded: -1 left, +1 right, 0 off
+  blinkerSent = nil,    -- last indicator dir actually sent to the vehicle
+  blinkerSentAt = -9,   -- os.clock() of that send (in-flight guard)
+  activeTurn = nil,     -- {dir, pos={x,y}, dist}
+  weatherLabel = nil,
+  briefStops = {},      -- instance name -> {holdUntil=.. , done=bool}
+  activeStop = nil,     -- latched red-light instance {instance,pos,state}
+  lastSignal = nil,     -- last signal seen {instance,pos,state,kind} (fixture latch)
+  stuck = nil,          -- {timer, reverseRequested, rerouteRequested}
+  signalActivatedAttempt = false,
+  reachedTimer = 0,
+  wrongWayTimer = 0,
+  finalApproach = false,
+  exactTarget = nil,    -- {x,y,z} numbers, captured while a route exists
+  decision = nil,
+}
+M._state = S
+
+local function queueCmd(veh, cmd)
+  if veh and veh.queueLuaCommand then
+    local ok = pcall(function() veh:queueLuaCommand(cmd) end)
+    return ok
+  end
+  return false
+end
+
+-- Indicators must come on well before the intersection, not when entering
+-- it: activate roughly 60 m ahead in town, up to ~140 m at highway speed
+-- (several seconds of visible signalling before the turn).
+local function blinkerActivationDist(speed)
+  return clamp(40 + (speed or 0) * 4.0, 60, 140)
+end
+
+local function applyBlinker(veh, dir, ev)
+  S.blinker = dir
+  local actual = actualBlinkerDir(ev)
+  if actual == 'hazard' then return end
+  if actual ~= nil then
+    if actual == dir then
+      S.blinkerSent = dir
+      return
+    end
+    if S.blinkerSent == dir and (os.clock() - S.blinkerSentAt) < 0.3 then return end
+  elseif S.blinkerSent == dir then
+    return
+  end
+  if dir < 0 then
+    -- Sent only on a real mismatch (see function head): re-sending every
+    -- tick would reset the indicator pulse and freeze the lamp on.
+    -- also repairs desync if the AI's own lane-change logic toggled it off.
+    queueCmd(veh, "if electrics and electrics.set_left_signal then electrics.set_left_signal(true, true) end")
+  elseif dir > 0 then
+    queueCmd(veh, "if electrics and electrics.set_right_signal then electrics.set_right_signal(true, true) end")
+  else
+    queueCmd(veh, "if electrics and electrics.stop_turn_signal then electrics.stop_turn_signal() end")
+  end
+  S.blinkerSent = dir
+  S.blinkerSentAt = os.clock()
+end
+
+function M.stopBlinker(veh)
+  S.blinker = 0
+  S.blinkerSent = 0
+  S.blinkerSentAt = os.clock()
+  S.activeTurn = nil
+  if veh then
+    queueCmd(veh, "if electrics and electrics.stop_turn_signal then electrics.stop_turn_signal() end")
+  end
+end
+
+local function resetEffects(veh)
+  M.stopBlinker(veh)
+  S.briefStops = {}
+  S.activeStop = nil
+  S.lastSignal = nil
+  S.stuck = nil
+  S.reachedTimer = 0
+  S.finalApproach = false
+  if S.weatherLabel ~= nil then
+    S.weatherLabel = nil
+    if veh then
+      queueCmd(veh, "if ai and ai.setAggression then ai.setAggression(0.3) end")
+    end
+  end
+end
+M.resetEffects = resetEffects
+
+-- ---------------------------------------------------------------------------
+-- Route analysis (GE core_groundMarkers.routePlanner)
+-- ---------------------------------------------------------------------------
+
+local ROUTE_COPY_MAX_DIST = 260
+
+local function analyzeRoute()
+  local gm = rawget(_G, 'core_groundMarkers')
+  if type(gm) ~= 'table' then return nil end
+  local planner = gm.routePlanner
+  if type(planner) ~= 'table' then return nil end
+  local path = planner.path
+  if type(path) ~= 'table' or #path < 1 then return nil end
+
+  local points = {}
+  local cum = {}
+  local acc = 0
+  for i = 1, #path do
+    local node = path[i]
+    if type(node) == 'table' and node.pos then
+      if #points > 0 then
+        local prev = points[#points]
+        local dx, dy = node.pos.x - prev.x, node.pos.y - prev.y
+        acc = acc + sqrt(dx * dx + dy * dy)
+      end
+      points[#points + 1] = { x = node.pos.x, y = node.pos.y, z = node.pos.z or 0 }
+      cum[#cum + 1] = acc
+      if acc > ROUTE_COPY_MAX_DIST then break end
+    end
+  end
+  if #points == 0 then return nil end
+  -- Last named waypoint: scan backwards from the route end (cheap).
+  -- This is where Autopilot finishes ("route done"), as with the base AI.
+  local lastWp = nil
+  local lastWpPos = nil
+  for i = #path, 1, -1 do
+    local node = path[i]
+    if type(node) == 'table' and type(node.wp) == 'string' and node.wp ~= '' then
+      lastWp = node.wp
+      if node.pos then
+        lastWpPos = { x = node.pos.x, y = node.pos.y, z = node.pos.z or 0 }
+      end
+      break
+    end
+  end
+
+  -- Exact destination: the fixed target node appended by the route planner
+  -- (last path point), which may be an arbitrary clicked position, not a
+  -- named waypoint. Fall back to getNextFixedWP()/getTargetPos().
+  local exact = nil
+  local okFixed, fixedPos = pcall(function()
+    if planner.getNextFixedWP then return planner:getNextFixedWP() end
+  end)
+  if okFixed and fixedPos and isNum(fixedPos.x) then
+    exact = { x = fixedPos.x, y = fixedPos.y, z = fixedPos.z or 0 }
+  end
+  if not exact and type(gm.getTargetPos) == 'function' then
+    local ok, tp = pcall(gm.getTargetPos)
+    if ok and tp and isNum(tp.x) then exact = { x = tp.x, y = tp.y, z = tp.z or 0 } end
+    if ok and type(tp) == 'string' and tp ~= '' then
+      lastWp = lastWp or tp
+    end
+  end
+  if not exact then
+    local lastNode = path[#path]
+    if type(lastNode) == 'table' and lastNode.pos then
+      exact = { x = lastNode.pos.x, y = lastNode.pos.y, z = lastNode.pos.z or 0 }
+    else
+      local lp = points[#points]
+      exact = { x = lp.x, y = lp.y, z = lp.z }
+    end
+  end
+
+  -- Remaining distance: prefer planner's maintained distToTarget, else
+  -- sum the copied prefix and add the straight remainder to the exact point.
+  local remaining = nil
+  local first = path[1]
+  if type(first) == 'table' and isNum(first.distToTarget) and first.distToTarget >= 0 then
+    remaining = first.distToTarget
+  elseif isNum(planner.distance) then
+    remaining = planner.distance
+  else
+    remaining = cum[#cum]
+    local lp = points[#points]
+    local dx, dy = exact.x - lp.x, exact.y - lp.y
+    remaining = remaining + sqrt(dx * dx + dy * dy)
+  end
+  -- When we only copied a prefix, remaining from distToTarget is the full
+  -- remainder; keep points as the prefix (enough for turns/final approach).
+  return { points = points, cum = cum, exact = exact, remaining = remaining, lastWp = lastWp, lastWpPos = lastWpPos }
+end
+M._analyzeRoute = analyzeRoute
+
+-- Waypoint name list for ai.driveUsingPath, taken from the navigation
+-- planner's (legal-direction biased) route instead of a single destination
+-- waypoint. The manual AI's own first leg (getPointNodePath with
+-- dirMult=nil) has no wrong-way penalty and can set off against traffic
+-- along the current segment; feeding it the planner route ahead of the
+-- vehicle avoids that. The first entry is the first named node at least
+-- `minAhead` metres along the route.
+local function buildRouteWpList(minAhead)
+  local gm = rawget(_G, 'core_groundMarkers')
+  if type(gm) ~= 'table' then return nil end
+  local planner = gm.routePlanner
+  if type(planner) ~= 'table' or type(planner.path) ~= 'table' or #planner.path == 0 then return nil end
+  minAhead = minAhead or 35
+  local named = {}
+  local acc = 0
+  local prev = nil
+  for i = 1, #planner.path do
+    local node = planner.path[i]
+    if type(node) == 'table' and node.pos then
+      if prev then
+        local dx, dy = node.pos.x - prev.x, node.pos.y - prev.y
+        acc = acc + sqrt(dx * dx + dy * dy)
+      end
+      prev = node.pos
+      if type(node.wp) == 'string' and node.wp ~= '' then
+        named[#named + 1] = { wp = node.wp, cum = acc }
+      end
+    end
+  end
+  if #named == 0 then return nil end
+  local startIdx = 1
+  for i = 1, #named do
+    if named[i].cum >= minAhead then startIdx = i; break end
+    startIdx = i
+  end
+  local list = {}
+  for i = startIdx, #named do list[#list + 1] = named[i].wp end
+  if #list > 600 then
+    local stride = math.ceil(#list / 600)
+    local decimated = {}
+    for i = 1, #list, stride do decimated[#decimated + 1] = list[i] end
+    if decimated[#decimated] ~= list[#list] then decimated[#decimated + 1] = list[#list] end
+    list = decimated
+  end
+  return list
+end
+M.buildRouteWpList = buildRouteWpList
+
+-- Alignment of the vehicle heading with the planned route (used before
+-- engaging). Returns nil when it cannot be determined.
+function M.checkEngageAlignment(veh)
+  if not veh then return nil end
+  local props = extra_utils.getVehicleProperties and extra_utils.getVehicleProperties(veh)
+  if not props or not props.dir or not props.center_pos then return nil end
+  local route = analyzeRoute()
+  if not route or not route.points then return nil end
+  return routeAlignment(props.dir.x, props.dir.y, props.center_pos.x, props.center_pos.y,
+    route.points, route.cum, 20)
+end
+
+-- ---------------------------------------------------------------------------
+-- Traffic signals (GE)
+-- ---------------------------------------------------------------------------
+
+local function checkSignal(veh, props, route)
+  local ts = rawget(_G, 'core_trafficSignals')
+  if type(ts) ~= 'table' or type(ts.getMapNodeSignals) ~= 'function' then return nil end
+  if not props or not props.center_pos then return nil end
+  if not (extra_utils.getClosestRoadInfo) then return nil end
+
+  local okActive, data = pcall(function() return ts.getData() end)
+  if not okActive or type(data) ~= 'table' then return nil end
+  if not data.active then
+    -- Freeroam maps may load signals without activating the simulation;
+    -- supervision needs live states, so activate once (no autoRun: when
+    -- loaded, sequences are already set up and this only resumes timers).
+    if data.loaded and not S.signalActivatedAttempt and type(ts.setActive) == 'function' then
+      S.signalActivatedAttempt = true
+      pcall(ts.setActive, true)
+      local ok2, data2 = pcall(function() return ts.getData() end)
+      if ok2 and type(data2) == 'table' then data = data2 end
+    end
+    if not data.active then return nil end
+  end
+
+  local okMap, mapSignals = pcall(ts.getMapNodeSignals)
+  if not okMap or type(mapSignals) ~= 'table' then return nil end
+
+  -- Candidate positions: ego vehicle plus route lookahead points. Near an
+  -- intersection findClosestRoad can already return the crossing segment,
+  -- so also check the segments the car is about to enter along its route.
+  local candidates = { props.center_pos }
+  if route and route.points and route.cum and #route.points >= 2 then
+    for _, d in ipairs({ 18, 35 }) do
+      if route.cum[#route.cum] > d then
+        local p = pointAtDistance(route.points, route.cum, d)
+        if p then
+          if type(vec3) == 'function' then
+            candidates[#candidates + 1] = vec3(p.x, p.y, p.z or 0)
+          else
+            candidates[#candidates + 1] = p
+          end
+        end
+      end
+    end
+  end
+
+  local vehId = veh and veh.getID and veh:getID()
+  local speed = props.speed or 0
+  local best = nil
+  local seen = {}
+
+  local function consider(dec)
+    if not dec then return end
+    if best == nil then
+      best = dec
+    else
+      local rank = { stop = 5, briefStop = 4, alert = 3, yield = 2, slow = 1 }
+      if (rank[dec.kind] or 0) > (rank[best.kind] or 0) then best = dec end
+    end
+  end
+
+  local function copyPos(pos, fallback)
+    local src = pos or fallback
+    if src and isNum(src.x) and isNum(src.y) then
+      return { x = src.x, y = src.y, z = src.z or 0 }
+    end
+    return nil
+  end
+
+  for _, candPos in ipairs(candidates) do
+    local n1, n2 = extra_utils.getClosestRoadInfo(candPos)
+    if n1 and n2 then
+      local entries = (mapSignals[n1] and mapSignals[n1][n2]) or (mapSignals[n2] and mapSignals[n2][n1])
+      if type(entries) == 'table' then
+        for _, entry in ipairs(entries) do
+          if type(entry) == 'table' and entry.instance and not seen[entry.instance] then
+            seen[entry.instance] = true
+            local instance = nil
+            if type(ts.getSignalByName) == 'function' then
+              local ok, inst = pcall(ts.getSignalByName, entry.instance)
+              if ok then instance = inst end
+            end
+            local relDist, aheadDot = nil, nil
+            if instance and instance.getVehPlacement and vehId ~= nil then
+              local ok, placement = pcall(function() return instance:getVehPlacement(vehId) end)
+              if ok and type(placement) == 'table' and isNum(placement.relDist) then
+                relDist = placement.relDist
+                aheadDot = placement.dot
+              end
+            end
+            if relDist == nil and entry.pos and props.center_pos then
+              local dx, dy = entry.pos.x - props.center_pos.x, entry.pos.y - props.center_pos.y
+              local dist = sqrt(dx * dx + dy * dy)
+              local fdx, fdy = props.dir.x, props.dir.y
+              local flen = sqrt(fdx * fdx + fdy * fdy)
+              if flen > 1e-6 and dist > 1e-6 then
+                aheadDot = (dx * fdx + dy * fdy) / (dist * flen)
+                relDist = -((props.center_pos.x - entry.pos.x) * (fdx / flen) + (props.center_pos.y - entry.pos.y) * (fdy / flen))
+              end
+            end
+            if isNum(relDist) and (aheadDot == nil or aheadDot > 0.3 or relDist >= 0) then
+              local stateName = entry.state
+              if instance and instance.getState then
+                local ok, st = pcall(function() return instance:getState() end)
+                if ok and type(st) == 'string' then stateName = st end
+              end
+              local kind = signalKindFromState(stateName, entry.action)
+              local stopDist = -relDist
+              local posCopy = copyPos(entry.pos, instance and instance.pos)
+              if posCopy then
+                S.lastSignal = { instance = entry.instance, pos = posCopy, state = stateName, kind = kind }
+              end
+              if relDist >= 0 then
+                -- Stop line just passed: information-only fixture (no braking),
+                -- kept until ~6 m past the signal so it stays visible while
+                -- crossing the intersection.
+                if S.activeStop and S.activeStop.instance == entry.instance then
+                  S.activeStop = nil
+                end
+                local latch = S.briefStops[entry.instance]
+                if latch and latch.done then S.briefStops[entry.instance] = nil end
+                consider({
+                  hold = false, capMs = nil, profile = false, kind = kind, infoOnly = true,
+                  instance = entry.instance, state = stateName, pos = posCopy, stopDist = stopDist,
+                })
+              elseif relDist < 5 or (kind == 'go' and relDist < 12) then
+                if kind == 'stop' then
+                  S.activeStop = {
+                    instance = entry.instance,
+                    pos = posCopy,
+                    state = stateName,
+                  }
+                elseif kind == 'go' and S.activeStop and S.activeStop.instance == entry.instance then
+                  S.activeStop = nil
+                end
+                local latch = S.briefStops[entry.instance]
+                if not (latch and latch.done) then
+                  local dec = signalDecision(kind, stopDist, speed)
+                  if dec then
+                    dec.instance = entry.instance
+                    dec.state = stateName
+                    dec.pos = posCopy
+                    dec.stopDist = stopDist
+                    dec.kind = kind
+                    consider(dec)
+                  elseif kind == 'go' then
+                    -- Green light: no braking, but still reported so the
+                    -- vision app shows the fixture (like Tesla FSD).
+                    consider({
+                      hold = false, capMs = nil, profile = false, kind = 'go', infoOnly = true,
+                      instance = entry.instance, state = stateName, pos = posCopy, stopDist = stopDist,
+                    })
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- Latched signals: keep braking to a red line even when the current
+  -- segment no longer reports it (junction area), and keep ANY signal
+  -- (including green) visible as a fixture until ~6 m past it.
+  local function synthetic(src, brakingKind)
+    if not src or not src.pos or not props.center_pos or not props.dir then return nil end
+    local sp = src.pos
+    if not (isNum(sp.x) and isNum(sp.y)) then return nil end
+    local dx, dy = sp.x - props.center_pos.x, sp.y - props.center_pos.y
+    local dist = sqrt(dx * dx + dy * dy)
+    local flen = sqrt(props.dir.x * props.dir.x + props.dir.y * props.dir.y)
+    if flen < 1e-6 or dist < 1e-6 or dist >= 180 then return nil end
+    local fwdDist = (dx * (props.dir.x / flen) + dy * (props.dir.y / flen))
+    if fwdDist < -6 then return nil end -- passed and gone: caller clears latch
+    if brakingKind and fwdDist >= 0 then
+      local dec = signalDecision(brakingKind, fwdDist, speed)
+      if dec then
+        dec.instance = src.instance
+        dec.state = src.state
+        dec.pos = { x = sp.x, y = sp.y, z = sp.z or 0 }
+        dec.stopDist = fwdDist
+        dec.kind = brakingKind
+        dec.latched = true
+        return dec
+      end
+    end
+    return {
+      hold = false, capMs = nil, profile = false, kind = src.kind or brakingKind,
+      infoOnly = true, latched = true, instance = src.instance, state = src.state,
+      pos = { x = sp.x, y = sp.y, z = sp.z or 0 }, stopDist = fwdDist,
+    }
+  end
+
+  if best == nil and S.activeStop then
+    local dec = synthetic(S.activeStop, 'stop')
+    if dec then
+      best = dec
+    else
+      S.activeStop = nil
+    end
+  end
+  if best == nil and S.lastSignal then
+    local dec = synthetic(S.lastSignal, nil)
+    if dec then
+      best = dec
+    else
+      S.lastSignal = nil
+    end
+  end
+  return best
+end
+M._checkSignal = checkSignal
+
+-- ---------------------------------------------------------------------------
+-- Weather (GE)
+-- ---------------------------------------------------------------------------
+
+local function readWeather()
+  local precip, fog, tempK, preset = nil, nil, nil, nil
+  local env = rawget(_G, 'core_environment')
+  if type(env) == 'table' then
+    if type(env.getPrecipitation) == 'function' then
+      local ok, v = pcall(env.getPrecipitation); if ok then precip = v end
+    end
+    if type(env.getFogDensity) == 'function' then
+      local ok, v = pcall(env.getFogDensity); if ok then fog = v end
+    end
+    if type(env.getTemperatureK) == 'function' then
+      local ok, v = pcall(env.getTemperatureK); if ok then tempK = v end
+    end
+  end
+  local weather = rawget(_G, 'core_weather')
+  if type(weather) == 'table' and type(weather.getCurrentWeatherPreset) == 'function' then
+    local ok, v = pcall(weather.getCurrentWeatherPreset); if ok then preset = v end
+  end
+  return classifyWeather(precip, fog, tempK, preset)
+end
+M._readWeather = readWeather
+
+-- Is a vehicle alongside in the target lane (blind-spot check from the
+-- front-sensor vehicle list)? dirSign: -1 left lane, +1 right lane.
+local function adjacentLaneBlocked(ctx, dirSign, props)
+  if not ctx or not props or not props.center_pos or not props.dir or not props.dir_right then return false end
+  local front = ctx.frontData
+  if type(front) ~= 'table' or type(front[2]) ~= 'table' then return false end
+  local fl = sqrt(props.dir.x * props.dir.x + props.dir.y * props.dir.y)
+  local rl = sqrt(props.dir_right.x * props.dir_right.x + props.dir_right.y * props.dir_right.y)
+  if fl < 1e-6 or rl < 1e-6 then return false end
+  local fx, fy = props.dir.x / fl, props.dir.y / fl
+  local rx, ry = props.dir_right.x / rl, props.dir_right.y / rl
+  for _, d in ipairs(front[2]) do
+    local op = type(d) == 'table' and d.other_veh_props or nil
+    if op and op.center_pos then
+      local relx, rely = op.center_pos.x - props.center_pos.x, op.center_pos.y - props.center_pos.y
+      local lon = relx * fx + rely * fy
+      local lat = relx * rx + rely * ry
+      local inBand = dirSign > 0
+        and (lat > 1.2 and lat < 5.5)
+        or (lat < -1.2 and lat > -5.5)
+      if inBand and lon > -4 and lon < 20 then return true end
+    end
+  end
+  return false
+end
+
+-- ---------------------------------------------------------------------------
+-- Main update
+-- ---------------------------------------------------------------------------
+
+-- ctx: { veh, props, frontData (sensor_state.front), userMaxSpeed, tsrLimitMs }
+-- Returns decision (also stored in S.decision):
+-- { blinker, route, exact, remaining, lastWp, finalApproach, lookahead,
+--   lookaheadSpeed, hold, speedCapMs, weather, signal, reached, turnDir }
+function M.update(dt, ctx)
+  dt = dt or 0
+  ctx = ctx or {}
+  local veh = ctx.veh
+  local props = ctx.props
+  S.timer = S.timer + dt
+  if S.timer < 0.15 and S.decision then return S.decision end
+  S.timer = 0
+  local stepDt = 0.15
+
+  local decision = { blinker = 0, hold = false, speedCapMs = huge, reached = false }
+
+  local route = analyzeRoute()
+  decision.route = route
+  if route then
+    decision.exact = route.exact
+    decision.remaining = route.remaining
+    decision.lastWp = route.lastWp
+    if route.exact then
+      S.exactTarget = { x = route.exact.x, y = route.exact.y, z = route.exact.z }
+    end
+  elseif S.exactTarget then
+    decision.exact = S.exactTarget
+  end
+
+  local speed = (props and props.speed) or 0
+
+  -- Wrong-way watchdog --------------------------------------------------------
+  -- Compare the heading with the route direction ahead; sustained driving
+  -- against the planned (legal) route must never happen.
+  if route and props and props.dir and props.center_pos then
+    decision.alignment = routeAlignment(props.dir.x, props.dir.y,
+      props.center_pos.x, props.center_pos.y, route.points, route.cum, 20)
+  end
+  S.wrongWayTimer, decision.wrongWay = wrongWayStep(S.wrongWayTimer, decision.alignment, speed, stepDt)
+
+  -- Weather ---------------------------------------------------------------
+  local weather = readWeather()
+  decision.weather = weather
+  if weather.label ~= S.weatherLabel then
+    local first = S.weatherLabel ~= nil
+    S.weatherLabel = weather.label
+    if veh then
+      queueCmd(veh, string.format("if ai and ai.setAggression then ai.setAggression(%.3f) end", weather.aggression))
+      if weather.label ~= 'dry' then
+        queueCmd(veh, "if electrics and electrics.setLightsState then electrics.setLightsState(1) end")
+      end
+    end
+    if first and ui_message then
+      local names = { dry = 'dry', rain = 'rain', snow = 'snow/ice', fog = 'fog', ['rain+fog'] = 'rain and fog', ['snow+fog'] = 'snow and fog' }
+      ui_message('Autopilot weather mode: ' .. (names[weather.label] or weather.label)
+        .. string.format(' (speed %.0f%%)', weather.factor * 100))
+    end
+  end
+  if weather.capMs < huge then
+    decision.speedCapMs = min(decision.speedCapMs, weather.capMs)
+  end
+
+  -- Traffic signals ---------------------------------------------------------
+  local signal = checkSignal(veh, props, route)
+  if signal then
+    decision.signal = signal
+    if signal.infoOnly then
+      -- Fixture-only report (green light, or a signal just passed): shown
+      -- in the vision app, never brakes or holds the car.
+    elseif signal.kind == 'briefStop' then
+      local latch = S.briefStops[signal.instance] or {}
+      S.briefStops[signal.instance] = latch
+      if signal.stopDist <= 3.5 and speed < 0.5 then
+        latch.holdTimer = (latch.holdTimer or 0) + stepDt
+        if latch.holdTimer >= 1.2 then latch.done = true end
+      end
+      if latch.done then
+        signal = nil
+        decision.signal = nil
+      else
+        decision.hold = decision.hold or signal.hold
+        if signal.capMs then decision.speedCapMs = min(decision.speedCapMs, signal.capMs) end
+      end
+    else
+      decision.hold = decision.hold or signal.hold
+      if signal.capMs then decision.speedCapMs = min(decision.speedCapMs, signal.capMs) end
+    end
+  end
+  -- (finished brief-stop latches are cleared in checkSignal once the
+  -- vehicle has passed the stop line)
+
+  -- Turn signals ------------------------------------------------------------
+  -- Stateless per analysis: signal for the first significant bend within
+  -- the (generous) activation distance, keep signalling through the turn
+  -- until the heading has aligned with the outgoing road, then stop.
+  local turnDir = 0
+  local turn = nil
+  if route and route.points and #route.points >= 3 then
+    local actDist = blinkerActivationDist(speed)
+    turn = findTurn(route.points, route.cum, actDist, 20)
+    if turn then
+      if turn.dist > 4 then
+        turnDir = turn.dir
+      elseif props and props.dir then
+        local total = route.cum[#route.cum]
+        local out = pointAtDistance(route.points, route.cum, min(total, turn.dist + 15))
+        local headingErr = nil
+        if out then
+          local ox, oy = out.x - turn.pos.x, out.y - turn.pos.y
+          local ol = sqrt(ox * ox + oy * oy)
+          local hx, hy = props.dir.x, props.dir.y
+          local hl = sqrt(hx * hx + hy * hy)
+          if ol > 1e-6 and hl > 1e-6 then
+            local cross = (hx / hl) * (oy / ol) - (hy / hl) * (ox / ol)
+            local dot = (hx / hl) * (ox / ol) + (hy / hl) * (oy / ol)
+            headingErr = abs(atan2(cross, dot))
+          end
+        end
+        if headingErr == nil or headingErr > 0.2 then
+          turnDir = turn.dir
+        end
+      else
+        turnDir = turn.dir
+      end
+    end
+  end
+  decision.turnDir = turnDir
+  decision.turnDist = (turnDir ~= 0 and turn) and turn.dist or nil
+
+  -- Lane change (planned by the AI, reported via extension ctx): signal
+  -- well in advance, and drive more cautiously while it is pending/active
+  -- -- slower still when the target lane is occupied alongside.
+  local finalBlinkerDir = turnDir
+  local aiLaneChangeSignal = laneChangeSignalOwnedByAI(ctx.laneChange)
+  if aiLaneChangeSignal then
+    local lcDir = laneChangeDir(ctx.laneChange.side)
+    local lcDist = ctx.laneChange.dist
+    local blocked = adjacentLaneBlocked(ctx, lcDir, props)
+    decision.laneChange = { dir = lcDir, dist = lcDist, blocked = blocked }
+    local cap = laneChangeCap(lcDist, blocked)
+    if cap then decision.speedCapMs = min(decision.speedCapMs, cap) end
+    local lcActDist = clamp(30 + speed * 3.0, 40, 110)
+    if lcDist == nil or lcDist <= lcActDist then
+      if finalBlinkerDir == 0 or (lcDist or 0) < (decision.turnDist or huge) then
+        finalBlinkerDir = lcDir
+      end
+    end
+  end
+  decision.blinker = finalBlinkerDir
+  -- The base BeamNG AI already signals its route turns and lane changes.
+  -- During a planned lane change, leave its signal untouched instead of
+  -- correcting it from a possibly stale GE-side route snapshot.
+  if veh and not aiLaneChangeSignal then applyBlinker(veh, finalBlinkerDir, ctx.ev) end
+
+  -- Route done at the last waypoint ----------------------------------------
+  -- Autopilot finishes at the final named waypoint of the navigation route
+  -- (where the base AI reports "route done"), not at the exact clicked
+  -- point beyond it. This was the original, correct behaviour.
+  local exact = decision.exact
+  local lastWpPos = (route and route.lastWpPos) or nil
+  decision.lastWpPos = lastWpPos
+  local distToExact = huge
+  if exact and props and props.center_pos then
+    local dx, dy = exact.x - props.center_pos.x, exact.y - props.center_pos.y
+    distToExact = sqrt(dx * dx + dy * dy)
+  end
+  decision.distToExact = distToExact
+  local distToLastWp = huge
+  if lastWpPos and props and props.center_pos then
+    local dx, dy = lastWpPos.x - props.center_pos.x, lastWpPos.y - props.center_pos.y
+    distToLastWp = sqrt(dx * dx + dy * dy)
+  end
+  decision.distToLastWp = distToLastWp
+  decision.finalApproach = false
+
+  if lastWpPos and distToLastWp <= 3.5 and speed < 0.6 then
+    S.reachedTimer = S.reachedTimer + stepDt
+    if S.reachedTimer >= 0.7 then decision.routeDone = true end
+  else
+    S.reachedTimer = 0
+  end
+  decision.reached = decision.routeDone and true or false
+
+  -- Stuck in an intersection (deadlock) handling -----------------------------
+  -- Stopped mid-route with plenty of route left and no signal hold: e.g.
+  -- waiting to turn left while an oncoming vehicle also waits to turn.
+  -- Graduated escape: wait -> creep around the blocker (nudge point offset
+  -- away from the nearest vehicle ahead, from the front-sensor data) ->
+  -- reverse a little to free space -> reroute -> hand back to the driver.
+  -- The extension executes nudge/reverse/reroute; this module decides.
+  if ctx.stuckRecovered then S.stuck = nil end
+  local stuckTimer = 0
+  if route and props and props.center_pos and props.dir
+    and isNum(decision.remaining) and decision.remaining > 10
+    and distToLastWp > 10 and not decision.routeDone and not decision.hold
+    and speed < 0.4 then
+    if not S.stuck then
+      S.stuck = { timer = 0, reverseRequested = false, rerouteRequested = false }
+    end
+    S.stuck.timer = S.stuck.timer + stepDt
+    stuckTimer = S.stuck.timer
+  else
+    S.stuck = nil
+  end
+  if S.stuck then
+    local phase = stuckPhaseFor(stuckTimer)
+    decision.stuck = true
+    decision.stuckPhase = phase
+    decision.stuckTimer = stuckTimer
+    if phase == 'nudge' and route.points and #route.points >= 2 then
+      local base = pointAtDistance(route.points, route.cum, 8)
+      local offset = 0
+      local front = ctx.frontData
+      if base and type(front) == 'table' and type(front[2]) == 'table'
+        and props.dir_right then
+        local fl = sqrt(props.dir.x * props.dir.x + props.dir.y * props.dir.y)
+        local rl = sqrt(props.dir_right.x * props.dir_right.x + props.dir_right.y * props.dir_right.y)
+        if fl > 1e-6 and rl > 1e-6 then
+          local fx, fy = props.dir.x / fl, props.dir.y / fl
+          local rx, ry = props.dir_right.x / rl, props.dir_right.y / rl
+          local best = nil
+          for _, d in ipairs(front[2]) do
+            local op = type(d) == 'table' and d.other_veh_props or nil
+            if op and op.center_pos then
+              local relx, rely = op.center_pos.x - props.center_pos.x, op.center_pos.y - props.center_pos.y
+              local lon, lat = relx * fx + rely * fy, relx * rx + rely * ry
+              if lon > -2 and lon < 22 and abs(lat) < 4.5 and (not best or lon < best.lon) then
+                best = { lon = lon, lat = lat }
+              end
+            end
+          end
+          if best then
+            offset = (best.lat >= 0 and -2.2) or 2.2 -- away from the blocker
+          end
+          decision.escapePoint = {
+            x = base.x + rx * offset, y = base.y + ry * offset, z = base.z or 0,
+          }
+          decision.escapeSpeed = 1.8
+        end
+      end
+    elseif phase == 'reverse' and not S.stuck.reverseRequested then
+      decision.shouldReverse = true
+      S.stuck.reverseRequested = true
+    elseif phase == 'reroute' and not S.stuck.rerouteRequested then
+      decision.shouldReroute = true
+      S.stuck.rerouteRequested = true
+    elseif phase == 'giveup' then
+      decision.shouldDisengageStuck = true
+    end
+  end
+
+  S.decision = decision
+  return decision
+end
+
+function M.reset()
+  S.timer = 0
+  S.activeTurn = nil
+  S.blinker = 0
+  S.blinkerSent = nil
+  S.blinkerSentAt = -9
+  S.weatherLabel = nil
+  S.briefStops = {}
+  S.activeStop = nil
+  S.lastSignal = nil
+  S.stuck = nil
+  S.signalActivatedAttempt = false
+  S.reachedTimer = 0
+  S.wrongWayTimer = 0
+  S.finalApproach = false
+  S.exactTarget = nil
+  S.decision = nil
+end
+
+function M.clearStuck()
+  S.stuck = nil
+end
+
+-- Exports for tests
+M._classifyWeather = classifyWeather
+M._cumulativeDistances = cumulativeDistances
+M._pointAtDistance = pointAtDistance
+M._findTurn = findTurn
+M._signalDecision = signalDecision
+M._signalKindFromState = signalKindFromState
+M._routeAlignment = routeAlignment
+M._wrongWayStep = wrongWayStep
+M._blinkerActivationDist = blinkerActivationDist
+M._laneChangeCap = laneChangeCap
+M._actualBlinkerDir = actualBlinkerDir
+M._applyBlinker = applyBlinker
+M._stuckPhaseFor = stuckPhaseFor
+M._rampSpeed = rampSpeed
+M._lcCorrectionFor = lcCorrectionFor
+M._laneChangeDir = laneChangeDir
+M._laneChangeSignalOwnedByAI = laneChangeSignalOwnedByAI
+
+return M

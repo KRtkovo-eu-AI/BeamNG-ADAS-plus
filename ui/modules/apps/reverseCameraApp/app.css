@@ -1,0 +1,24 @@
+.reverse-camera {
+  position: relative;
+  background: #0b0d10;
+  overflow: hidden;
+  container-type: size;
+}
+
+.reverse-camera img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.15s linear;
+}
+
+.reverse-camera canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}

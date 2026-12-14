@@ -95,6 +95,10 @@
         <span>Status</span>
         <span>{{ vm.auto_park_status }}</span>
       </div>
+      <div class="detail-row">
+        <span>Entry mode</span>
+        <span>{{ vm.auto_park_entry_mode === 'front' ? 'Front-in' : 'Rear-in (default)' }}</span>
+      </div>
     </div>
   </div>
 </div>

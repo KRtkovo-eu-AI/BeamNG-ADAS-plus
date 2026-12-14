@@ -80,6 +80,7 @@ angular.module('beamng.apps')
             vm.lane_width = status.lane_width;
             vm.auto_park_active = status.auto_park_active;
             vm.auto_park_status = status.auto_park_status;
+            vm.auto_park_entry_mode = status.auto_park_entry_mode;
             vm.driving_profile_name = status.driving_profile_name || 'comfort';
             vm.following_time = status.following_time || 1.0;
 
