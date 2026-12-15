@@ -12,11 +12,11 @@ local CAMERA_FOV = math.deg(2 * math.atan((BASE_HEIGHT * 0.5) / FOCAL_LENGTH))
 local CAMERA_PITCH = math.atan((BASE_HEIGHT * 0.5 - HORIZON_Y) / FOCAL_LENGTH)
 local RECT_TIMEOUT = 1.5
 local MAX_RENDER_WIDTH, MAX_RENDER_HEIGHT = 1280, 720
-local VEHICLE_MASK = rawget(_G, 'SOTMVehicle')
 
 local view = nil
 local viewSize = {w = 0, h = 0}
 local rect = {x = 0, y = 0, w = 0, h = 0, updatedAt = 0}
+local failureReason = nil
 
 local function finiteNumber(value)
   local n = tonumber(value)
@@ -35,9 +35,16 @@ end
 local function ensureView()
   -- Never fall back to rendering the whole scene: the Canvas remains the
   -- autopilot visualization, and this view is strictly a vehicle-only layer.
-  if type(VEHICLE_MASK) ~= 'number' or VEHICLE_MASK == 0 then return nil end
+  local vehicleMask = rawget(_G, 'SOTMVehicle')
+  if type(vehicleMask) ~= 'number' or vehicleMask == 0 then
+    failureReason = 'SOTMVehicle vehicle mask is unavailable'
+    return nil
+  end
   if view then return view end
-  if not RenderViewManagerInstance then return nil end
+  if not RenderViewManagerInstance then
+    failureReason = 'RenderView manager is unavailable'
+    return nil
+  end
 
   local ok, result = pcall(function()
     local rv = RenderViewManagerInstance:getOrCreateView(VIEW_NAME)
@@ -50,15 +57,24 @@ local function ensureView()
     rv.renderEditorGizmo = false
     rv.renderShadows = true
     rv.usePostEffects = true
-    rv.objectTypeWhitelistMask = VEHICLE_MASK
+    rv.objectTypeWhitelistMask = vehicleMask
     rv.objectTypeBlacklistMask = 0
-    rv.shadowCasterObjectTypeWhitelistMask = VEHICLE_MASK
+    rv.shadowCasterObjectTypeWhitelistMask = vehicleMask
     rv.shadowCasterObjectTypeBlacklistMask = 0
     rv.clearColor = ColorF(0, 0, 0, 0)
     pcall(function() rv.vehicleMirrorsEnabled = false end)
     return rv
   end)
-  if ok then view = result end
+  if not ok then
+    failureReason = 'RenderView setup failed: ' .. tostring(result)
+    return nil
+  end
+  view = result
+  if not view then
+    failureReason = 'RenderView creation returned no view'
+    return nil
+  end
+  failureReason = nil
   return view
 end
 
@@ -73,6 +89,7 @@ function M.setRect(x, y, width, height)
     rect.x, rect.y, rect.w, rect.h = 0, 0, 0, 0
     rect.updatedAt = os.clock()
     hideView()
+    failureReason = 'Autopilot Vision viewport is hidden or too small'
     return false
   end
 
@@ -93,6 +110,7 @@ function M.setRect(x, y, width, height)
     rect.x, rect.y, rect.w, rect.h = 0, 0, 0, 0
     rect.updatedAt = os.clock()
     hideView()
+    failureReason = 'Autopilot Vision viewport is outside the screen'
     return false
   end
 
@@ -104,16 +122,19 @@ end
 function M.update(_dt, veh, props)
   if rect.w < 32 or rect.h < 32 or os.clock() - rect.updatedAt > RECT_TIMEOUT then
     hideView()
+    failureReason = 'Autopilot Vision viewport is hidden or expired'
     return false
   end
   if not veh or not props or not props.center_pos or not props.dir then
     hideView()
+    failureReason = 'Vehicle pose is unavailable'
     return false
   end
 
   local forwardLength = math.sqrt(props.dir.x * props.dir.x + props.dir.y * props.dir.y)
   if forwardLength < 1e-6 then
     hideView()
+    failureReason = 'Vehicle heading is invalid'
     return false
   end
 
@@ -160,11 +181,22 @@ function M.update(_dt, veh, props)
     )
   end)
   rv.active = ok and updated and true or false
+  if not ok then
+    failureReason = 'RenderView camera update failed: ' .. tostring(updated)
+  elseif not updated then
+    failureReason = 'RenderView camera update returned false'
+  else
+    failureReason = nil
+  end
   return rv.active
 end
 
 function M.isActive()
   return view ~= nil and view.active == true
+end
+
+function M.getStatusReason()
+  return failureReason
 end
 
 function M.destroy()
@@ -175,6 +207,7 @@ function M.destroy()
   viewSize.w, viewSize.h = 0, 0
   rect.x, rect.y, rect.w, rect.h = 0, 0, 0, 0
   rect.updatedAt = 0
+  failureReason = nil
 end
 
 return M

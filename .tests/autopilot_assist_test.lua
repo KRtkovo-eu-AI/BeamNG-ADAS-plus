@@ -11,11 +11,14 @@ local function load(world)
   package.loaded[MODULE] = nil
   package.loaded[EXTRA] = {
     getClosestRoadInfo = function() return world.roadN1, world.roadN2, 0 end,
+    getVehicleProperties = world.getVehicleProperties or function(veh) return veh and veh.props end,
+    isVehicleGhost = world.isVehicleGhost or function() return false end,
   }
   _G.core_groundMarkers = world.groundMarkers
   _G.core_trafficSignals = world.trafficSignals
   _G.core_environment = world.environment
   _G.core_weather = world.weather
+  _G.be = world.be
   _G.ui_message = function() end
   return require(MODULE)
 end
@@ -178,6 +181,30 @@ describe('autopilotAssist traffic signals', function()
     expect(dec.kind).toEqual('stop')
     expect(dec.stopDist).toEqual(25)
     expect(dec.state).toEqual('redTrafficLight')
+  end)
+
+  it('ignores a red light on the other vertical road level', function()
+    local instance = {
+      pos = {x = 25, y = 0, z = 0},
+      dir = {x = 1, y = 0, z = 0},
+      getVehPlacement = function() return {dot = 1, dist = 25, relDist = -25} end,
+      getState = function() return 'redTrafficLight' end,
+    }
+    local m = load({
+      roadN1 = 'roadA', roadN2 = 'roadB',
+      trafficSignals = {
+        getData = function() return {active = true} end,
+        getMapNodeSignals = function()
+          return {roadA = {roadB = {{instance = 'lowerSig', action = 2,
+            state = 'redTrafficLight', pos = instance.pos}}}}
+        end,
+        getSignalByName = function() return instance end,
+      },
+    })
+    local veh = {getID = function() return 7 end}
+    local props = {center_pos = {x = 0, y = 0, z = 9}, dir = {x = 1, y = 0}, speed = 8, half_z = 1}
+    local route = {points = {{x = 0, y = 0, z = 9}, {x = 40, y = 0, z = 9}}}
+    expect(m._checkSignal(veh, props, route)).toEqual(nil)
   end)
 
   it('ignores signals when the signal system is inactive', function()
@@ -455,5 +482,168 @@ describe('autopilotAssist green signal reporting', function()
     expect(dec.infoOnly).toEqual(true)
     expect(dec.hold).toEqual(false)
     expect(dec.state).toEqual('greenTrafficLight')
+  end)
+
+  it('does not start stuck recovery while a red stop line is still active', function()
+    local signalState = 'redTrafficLight'
+    local instance = {
+      pos = {x = 50, y = 0, z = 0},
+      dir = {x = 1, y = 0, z = 0},
+      getVehPlacement = function() return {dot = 1, dist = 50, relDist = -50} end,
+      getState = function() return signalState end,
+    }
+    local gm = {
+      routePlanner = {
+        path = {
+          {pos = {x = 0, y = 0, z = 0}, distToTarget = 130},
+          {pos = {x = 60, y = 0, z = 0}, wp = 'wp_a'},
+          {pos = {x = 120, y = 0, z = 0}, wp = 'wp_b'},
+          {pos = {x = 130, y = 0, z = 0}, fixed = true},
+        },
+        getNextFixedWP = function() return {x = 130, y = 0, z = 0} end,
+      },
+      getTargetPos = function() return {x = 130, y = 0, z = 0} end,
+    }
+    local m = load({
+      groundMarkers = gm,
+      roadN1 = 'roadA', roadN2 = 'roadB',
+      trafficSignals = {
+        getData = function() return {active = true} end,
+        getMapNodeSignals = function()
+          return {roadA = {roadB = {{instance = 'queueSig', action = 2,
+            state = signalState, pos = instance.pos}}}}
+        end,
+        getSignalByName = function() return instance end,
+      },
+    })
+    local veh = {getID = function() return 1 end, queueLuaCommand = function() end}
+    local props = {
+      center_pos = {x = 0, y = 0, z = 0}, dir = {x = 1, y = 0, z = 0},
+      dir_right = {x = 0, y = -1, z = 0}, speed = 0, half_z = 0.8,
+    }
+
+    local red = m.update(0.15, {veh = veh, props = props})
+    expect(red.signalStopActive).toEqual(true)
+    expect(red.hold).toEqual(false) -- still following the approach braking profile
+    expect(red.stuck).toEqual(nil)
+
+    signalState = 'greenTrafficLight'
+    local green = m.update(0.15, {veh = veh, props = props})
+    expect(green.signalStopActive).toEqual(false)
+  end)
+
+  it('brakes to a stopped lead vehicle only while a stop signal is active', function()
+    local signalState = 'redTrafficLight'
+    local instance = {
+      pos = {x = 100, y = 0, z = 0},
+      dir = {x = 1, y = 0, z = 0},
+      getVehPlacement = function() return {dot = 1, dist = 100, relDist = -100} end,
+      getState = function() return signalState end,
+    }
+    local gm = {
+      routePlanner = {
+        path = {
+          {pos = {x = 0, y = 0, z = 0}, distToTarget = 130},
+          {pos = {x = 60, y = 0, z = 0}, wp = 'wp_a'},
+          {pos = {x = 120, y = 0, z = 0}, wp = 'wp_b'},
+          {pos = {x = 130, y = 0, z = 0}, fixed = true},
+        },
+        getNextFixedWP = function() return {x = 130, y = 0, z = 0} end,
+      },
+      getTargetPos = function() return {x = 130, y = 0, z = 0} end,
+    }
+    local m = load({
+      groundMarkers = gm,
+      roadN1 = 'roadA', roadN2 = 'roadB',
+      trafficSignals = {
+        getData = function() return {active = true} end,
+        getMapNodeSignals = function()
+          return {roadA = {roadB = {{instance = 'queueSig', action = 2,
+            state = signalState, pos = instance.pos}}}}
+        end,
+        getSignalByName = function() return instance end,
+      },
+    })
+    local lead = {
+      id = 2, center_pos = {x = 20, y = 0, z = 0},
+      dir = {x = 1, y = 0, z = 0}, speed = 0,
+      half_x = 0.9, half_y = 2, half_z = 0.8,
+    }
+    local veh = {getID = function() return 1 end, queueLuaCommand = function() end}
+    local props = {
+      center_pos = {x = 0, y = 0, z = 0}, dir = {x = 1, y = 0, z = 0},
+      dir_right = {x = 0, y = -1, z = 0}, speed = 8,
+      half_x = 0.9, half_y = 2, half_z = 0.8,
+    }
+    local dec = m.update(0.15, {
+      veh = veh, props = props,
+      frontData = {[3] = {{other_veh_props = lead}}},
+    })
+    local lightOnlyCap = m._signalDecision('stop', 100, 8).capMs
+    expect(dec.signalStopActive).toEqual(true)
+    expect(dec.signalQueueVehicle).toEqual(true)
+    expect(dec.speedCapMs < lightOnlyCap).toEqual(true)
+    expect(dec.hold).toEqual(false) -- braking toward the lead-car gap
+
+    signalState = 'greenTrafficLight'
+    local green = m.update(0.15, {
+      veh = veh, props = props,
+      frontData = {[3] = {{other_veh_props = lead}}},
+    })
+    expect(green.signalStopActive).toEqual(false)
+    expect(green.signalQueueVehicle).toEqual(nil)
+  end)
+
+  it('holds at the safe gap and rejects moving, adjacent, elevated, or oncoming vehicles', function()
+    local m = load()
+    local props = {
+      center_pos = {x = 0, y = 0, z = 0}, dir = {x = 1, y = 0, z = 0},
+      dir_right = {x = 0, y = -1, z = 0}, half_x = 0.9, half_y = 2, half_z = 0.8,
+    }
+    local lead = {
+      center_pos = {x = 8, y = 0, z = 0}, dir = {x = 1, y = 0, z = 0},
+      speed = 0, half_x = 0.9, half_y = 2, half_z = 0.8,
+    }
+    local frontData = {[3] = {{other_veh_props = lead}}}
+    local queue = m._stoppedLeadAhead({frontData = frontData}, props)
+    expect(queue ~= nil).toEqual(true)
+    expect(queue.hold).toEqual(true)
+    expect(queue.speedCapMs < 1).toEqual(true)
+
+    lead.speed = 2
+    expect(m._stoppedLeadAhead({frontData = frontData}, props)).toEqual(nil)
+    lead.speed = 0
+    lead.center_pos.y = 4
+    expect(m._stoppedLeadAhead({frontData = frontData}, props)).toEqual(nil)
+    lead.center_pos.y = 0
+    lead.center_pos.z = 6
+    expect(m._stoppedLeadAhead({frontData = frontData}, props)).toEqual(nil)
+    lead.center_pos.z = 0
+    lead.dir.x = -1
+    expect(m._stoppedLeadAhead({frontData = frontData}, props)).toEqual(nil)
+  end)
+
+  it('scans for a stopped lead vehicle when front sensor data is unavailable', function()
+    local lead = {
+      id = 2,
+      center_pos = {x = 18, y = 0, z = 0},
+      dir = {x = 1, y = 0, z = 0}, speed = 0,
+      half_x = 0.9, half_y = 2, half_z = 0.8,
+    }
+    local leadObject = {getID = function() return 2 end, props = lead}
+    local ownObject = {getID = function() return 1 end}
+    local objects = {ownObject, leadObject}
+    local m = load({be = {
+      getObjectCount = function() return #objects end,
+      getObject = function(_, index) return objects[index + 1] end,
+    }})
+    local props = {
+      center_pos = {x = 0, y = 0, z = 0}, dir = {x = 1, y = 0, z = 0},
+      dir_right = {x = 0, y = -1, z = 0}, speed = 8,
+      half_x = 0.9, half_y = 2, half_z = 0.8,
+    }
+    local queue = m._stoppedLeadAhead({scanVehicles = true, veh = ownObject}, props)
+    expect(queue ~= nil).toEqual(true)
+    expect(queue.vehicleId).toEqual(2)
   end)
 end)

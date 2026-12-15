@@ -47,4 +47,32 @@ describe('Autopilot Vision minimap road graph', function()
     expect(first[1].id).toEqual(second[1].id)
     expect(first[2].id).toEqual(second[2].id)
   end)
+
+  it('filters overlapping links to the vehicle elevation', function()
+    local network = load()
+    local graph = network.build({
+      groundA = {pos = {x = -10, y = 0, z = 0}, radius = 4, links = {groundB = {drivability = 1}}},
+      groundB = {pos = {x = 10, y = 0, z = 0}, radius = 4, links = {}},
+      bridgeA = {pos = {x = -10, y = 0, z = 9}, radius = 4, links = {bridgeB = {drivability = 1}}},
+      bridgeB = {pos = {x = 10, y = 0, z = 9}, radius = 4, links = {}},
+    })
+
+    local bridge = network.query(graph, 0, 0, 20, 9)
+    local ground = network.query(graph, 0, 0, 20, 0)
+    expect(#bridge).toEqual(1)
+    expect(bridge[1].id).toEqual('bridgeA|bridgeB')
+    expect(#ground).toEqual(1)
+    expect(ground[1].id).toEqual('groundA|groundB')
+  end)
+
+  it('uses route height and heading for stacked-road fixture matching', function()
+    local network = load()
+    local route = {{x = -20, y = 0, z = 8}, {x = 20, y = 0, z = 8}}
+    local pose = {x = 0, y = 0, gz = 8, fx = 1, fy = 0}
+    local position = {x = 10, y = 1, z = 8}
+
+    expect(network.matchesPath(position, {x = 1, y = 0}, route, pose)).toEqual(true)
+    expect(network.matchesPath({x = 10, y = 1, z = 0}, {x = 1, y = 0}, route, pose)).toEqual(false)
+    expect(network.matchesPath(position, {x = -1, y = 0}, route, pose)).toEqual(false)
+  end)
 end)

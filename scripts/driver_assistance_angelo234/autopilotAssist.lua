@@ -14,11 +14,12 @@
 -- aggression / lights commands on transitions). Pure helpers are exported
 -- with a leading underscore for unit tests.
 --
--- luacheck: globals ui_message core_groundMarkers core_trafficSignals core_environment core_weather map
+-- luacheck: globals ui_message core_groundMarkers core_trafficSignals core_environment core_weather map be
 
 local M = {}
 
 local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
+local visionRoadNetwork = require('scripts/driver_assistance_angelo234/visionRoadNetwork')
 
 local abs = math.abs
 local max = math.max
@@ -316,6 +317,98 @@ local function laneChangeDir(side)
   return side < 0 and -1 or 1
 end
 
+local function signalStopActive(signal)
+  return signal ~= nil and not signal.infoOnly
+    and (signal.kind == 'stop' or signal.kind == 'briefStop')
+    and isNum(signal.stopDist) and signal.stopDist >= -2
+end
+
+-- A stopped lead car at an active stop signal is a queue, not an obstacle to
+-- pass. Return a gradual speed cap to a 3 m bumper gap and a hard hold once the
+-- car reaches that gap. Prefer the sensor's same-road list; use a vehicle
+-- scan only when the extension explicitly opts in and that list has no match.
+local function stoppedLeadAhead(ctx, props)
+  if not ctx or not props or not props.center_pos or not props.dir or not props.dir_right then return nil end
+  local fx, fy = props.dir.x, props.dir.y
+  local rx, ry = props.dir_right.x, props.dir_right.y
+  local fl, rl = sqrt(fx * fx + fy * fy), sqrt(rx * rx + ry * ry)
+  if fl < 1e-6 or rl < 1e-6 then return nil end
+  fx, fy, rx, ry = fx / fl, fy / fl, rx / rl, ry / rl
+
+  local halfX = tonumber(props.half_x) or 1.0
+  local halfY = tonumber(props.half_y) or 2.2
+  local groundZ = (props.center_pos.z or 0) - (tonumber(props.half_z) or 0.8)
+  local candidates = nil
+  if type(ctx.frontData) == 'table' then
+    candidates = type(ctx.frontData[3]) == 'table' and ctx.frontData[3] or ctx.frontData[2]
+  end
+
+  local best = nil
+  local function consider(otherProps)
+    local pos = otherProps and otherProps.center_pos
+    local otherSpeed = otherProps and tonumber(otherProps.speed)
+    if not pos or not otherSpeed or otherSpeed > 1.5 then return end
+    local dx, dy = pos.x - props.center_pos.x, pos.y - props.center_pos.y
+    local longitudinal = dx * fx + dy * fy
+    local lateral = dx * rx + dy * ry
+    if longitudinal <= 0 or longitudinal >= 80 then return end
+
+    local otherHalfX = tonumber(otherProps.half_x) or 1.0
+    local otherHalfY = tonumber(otherProps.half_y) or 2.2
+    if abs(lateral) > halfX + otherHalfX + 0.6 then return end
+    local otherGroundZ = (pos.z or 0) - (tonumber(otherProps.half_z) or 0.8)
+    if abs(otherGroundZ - groundZ) > 3.0 then return end
+
+    if otherProps.dir then
+      local ohx, ohy = otherProps.dir.x, otherProps.dir.y
+      local ohl = sqrt(ohx * ohx + ohy * ohy)
+      if ohl > 1e-6 and (fx * ohx + fy * ohy) / ohl < 0.5 then return end
+    end
+
+    if not best or longitudinal < best.longitudinal then
+      local safeDistance = longitudinal - halfY - otherHalfY - 3.0
+      local cap = sqrt(2 * 1.5 * max(safeDistance - 0.8, 0))
+      best = {
+        longitudinal = longitudinal,
+        distance = safeDistance,
+        speedCapMs = cap,
+        hold = safeDistance <= 1.2 or cap <= 0.7,
+        vehicleId = otherProps.id,
+      }
+    end
+  end
+
+  if type(candidates) == 'table' then
+    for _, data in ipairs(candidates) do
+      consider(type(data) == 'table' and data.other_veh_props or nil)
+    end
+  end
+
+  if not best and ctx.scanVehicles
+    and type(extra_utils.getVehicleProperties) == 'function'
+    and type(extra_utils.isVehicleGhost) == 'function' then
+    local objects = rawget(_G, 'be')
+    if objects and type(objects.getObjectCount) == 'function' and type(objects.getObject) == 'function' then
+      local okCount, count = pcall(function() return objects:getObjectCount() end)
+      local ownId = ctx.veh and ctx.veh.getID and ctx.veh:getID()
+      if okCount and type(count) == 'number' then
+        for i = 0, count - 1 do
+          local okObject, other = pcall(function() return objects:getObject(i) end)
+          local otherId = okObject and other and other.getID and other:getID() or nil
+          if other and otherId ~= ownId then
+            local okProps, otherProps = pcall(extra_utils.getVehicleProperties, other)
+            if okProps and otherProps then
+              local okGhost, ghost = pcall(extra_utils.isVehicleGhost, other, otherProps)
+              if okGhost and not ghost then consider(otherProps) end
+            end
+          end
+        end
+      end
+    end
+  end
+  return best
+end
+
 local function laneChangeSignalOwnedByAI(laneChange)
   return type(laneChange) == 'table' and laneChangeDir(laneChange.side) ~= nil
 end
@@ -573,7 +666,7 @@ end
 local function checkSignal(veh, props, route)
   local ts = rawget(_G, 'core_trafficSignals')
   if type(ts) ~= 'table' or type(ts.getMapNodeSignals) ~= 'function' then return nil end
-  if not props or not props.center_pos then return nil end
+  if not props or not props.center_pos or not props.dir then return nil end
   if not (extra_utils.getClosestRoadInfo) then return nil end
 
   local okActive, data = pcall(function() return ts.getData() end)
@@ -615,6 +708,11 @@ local function checkSignal(veh, props, route)
 
   local vehId = veh and veh.getID and veh:getID()
   local speed = props.speed or 0
+  local fallbackPose = {
+    x = props.center_pos.x, y = props.center_pos.y,
+    gz = (props.center_pos.z or 0) - (props.half_z or 0.8),
+    fx = props.dir.x, fy = props.dir.y,
+  }
   local best = nil
   local seen = {}
 
@@ -643,12 +741,16 @@ local function checkSignal(veh, props, route)
       if type(entries) == 'table' then
         for _, entry in ipairs(entries) do
           if type(entry) == 'table' and entry.instance and not seen[entry.instance] then
-            seen[entry.instance] = true
             local instance = nil
             if type(ts.getSignalByName) == 'function' then
               local ok, inst = pcall(ts.getSignalByName, entry.instance)
               if ok then instance = inst end
             end
+            local signalPos = (instance and instance.pos) or entry.pos
+            local sameRoad = not signalPos or visionRoadNetwork.matchesPath(
+              signalPos, instance and instance.dir, route and route.points, fallbackPose)
+            if sameRoad then
+              seen[entry.instance] = true
             local relDist, aheadDot = nil, nil
             if instance and instance.getVehPlacement and vehId ~= nil then
               local ok, placement = pcall(function() return instance:getVehPlacement(vehId) end)
@@ -722,6 +824,7 @@ local function checkSignal(veh, props, route)
                   end
                 end
               end
+            end
             end
           end
         end
@@ -925,6 +1028,17 @@ function M.update(dt, ctx)
       if signal.capMs then decision.speedCapMs = min(decision.speedCapMs, signal.capMs) end
     end
   end
+  decision.signalStopActive = signalStopActive(signal)
+  if decision.signalStopActive then
+    local queue = stoppedLeadAhead(ctx, props)
+    if queue then
+      decision.signalQueueVehicle = true
+      decision.signalQueueDistance = queue.distance
+      decision.signalQueueVehicleId = queue.vehicleId
+      decision.speedCapMs = min(decision.speedCapMs, queue.speedCapMs)
+      decision.hold = decision.hold or queue.hold
+    end
+  end
   -- (finished brief-stop latches are cleared in checkSignal once the
   -- vehicle has passed the stop line)
 
@@ -1032,6 +1146,7 @@ function M.update(dt, ctx)
   if route and props and props.center_pos and props.dir
     and isNum(decision.remaining) and decision.remaining > 10
     and distToLastWp > 10 and not decision.routeDone and not decision.hold
+    and not decision.signalStopActive
     and speed < 0.4 then
     if not S.stuck then
       S.stuck = { timer = 0, reverseRequested = false, rerouteRequested = false }
@@ -1121,6 +1236,8 @@ M._cumulativeDistances = cumulativeDistances
 M._pointAtDistance = pointAtDistance
 M._findTurn = findTurn
 M._signalDecision = signalDecision
+M._signalStopActive = signalStopActive
+M._stoppedLeadAhead = stoppedLeadAhead
 M._signalKindFromState = signalKindFromState
 M._routeAlignment = routeAlignment
 M._wrongWayStep = wrongWayStep

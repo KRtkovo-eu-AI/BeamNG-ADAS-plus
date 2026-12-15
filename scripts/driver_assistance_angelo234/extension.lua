@@ -93,8 +93,8 @@ M._dp = loadModule('drivingProfiles')
 M._evasive = loadModule('evasiveSteering')
 M._park = loadModule('autoParkAssist')
 M._overtakeAssist = loadModule('overtakeAssist')
-M._autopilotAssist = loadModule('autopilotAssist')
 M._visionRoadNetwork = loadModule('visionRoadNetwork')
+M._autopilotAssist = loadModule('autopilotAssist')
 M._inputActionRegistration = loadModule('inputActionRegistration')
 M._autopilotVisionVehicleLayer = loadModule('autopilotVisionVehicleLayer')
 
@@ -134,6 +134,7 @@ M._overtake_toggle_block = false
 
 local autopilot_state = {
   disengage = nil,
+  signalQueueAvoidCarsOff = false,
   refresh = function() end
 }
 
@@ -1020,6 +1021,20 @@ autopilot_state.hold_template = [[
     end
   ]]
 
+autopilot_state.signal_queue_avoid_cars_template = [[
+    if ai and ai.setAvoidCars then ai.setAvoidCars(%q) end
+  ]]
+
+autopilot_state.applySignalQueueAvoidCars = function(veh, active)
+  if not veh then return end
+  active = active and true or false
+  if autopilot_state.signalQueueAvoidCarsOff == active then return end
+  veh:queueLuaCommand(string.format(
+    autopilot_state.signal_queue_avoid_cars_template,
+    active and 'off' or 'on'))
+  autopilot_state.signalQueueAvoidCarsOff = active
+end
+
 -- decision (autopilotAssist) may impose a weather/signal speed cap or a
 -- full hold (red light / stop sign at the stop line).
 autopilot_state.applySpeed = function(veh, decision)
@@ -1104,6 +1119,7 @@ local function autopilotEngage(wpList, announce)
   autopilot_state.stuckRerouteTried = false
   autopilot_state.wasNudging = false
   autopilot_state.reverseManeuver = nil
+  autopilot_state.signalQueueAvoidCarsOff = false
   autopilot_state.lcSubsystem = (hasLaneCenteringAssistPart()
     and autopilot_state.lcSubsystemPref ~= false) and true or false
   if M.queueLaneCenteringCorrection then M.queueLaneCenteringCorrection(veh, 0) end
@@ -1150,6 +1166,7 @@ autopilot_state.disengage = function(message)
   autopilot_state.stuckRerouteTried = false
   autopilot_state.wasNudging = false
   autopilot_state.lcSubsystem = false
+  autopilot_state.signalQueueAvoidCarsOff = false
   autopilot_state.slotTimer = 0
   autopilot_state.routeKey = nil
   autopilot_state.noRouteTimer = 0
@@ -1353,10 +1370,17 @@ autopilot_state.refresh = function(dt, veh)
       userMaxSpeed = autopilot_state.maxSpeed,
       laneChange = laneChangeCtx,
       ev = electrics_values_angelo234,
+      -- Vehicle scanning is only a fallback when sensor data has no stopped
+      -- lead match, and the assist only considers it during a stop signal.
+      scanVehicles = true,
     })
     if ok then decision = res end
   end
   autopilot_state.decision = decision
+  if autopilot_state.applySignalQueueAvoidCars then
+    autopilot_state.applySignalQueueAvoidCars(veh,
+      decision and decision.signalQueueVehicle)
+  end
 
   if decision and decision.routeDone then
     autopilot_state.disengage("Autopilot: route done")
@@ -1464,6 +1488,13 @@ if electrics then electrics.values.throttleOverride = 0; electrics.values.brakeO
     local wpList = (M._autopilotAssist and M._autopilotAssist.buildRouteWpList
       and M._autopilotAssist.buildRouteWpList()) or { target }
     queueAutopilotRetarget(veh, wpList)
+    -- Retargeting explicitly sets avoidCars='on'; re-apply queue suppression
+    -- after that command, in FIFO order, if this red-light queue is still live.
+    autopilot_state.signalQueueAvoidCarsOff = false
+    if autopilot_state.applySignalQueueAvoidCars then
+      autopilot_state.applySignalQueueAvoidCars(veh,
+        decision and decision.signalQueueVehicle)
+    end
     autopilot_current_target = wpList[#wpList] or target
   end
 end
@@ -1791,6 +1822,9 @@ M.getADASStatus = function()
     autopilot_lc_subsystem = (autopilot_system_on and autopilot_state.lcSubsystem) or false,
     vision_vehicle_layer_active = M._autopilotVisionVehicleLayer
       and M._autopilotVisionVehicleLayer.isActive() or false,
+    vision_vehicle_layer_reason = M._autopilotVisionVehicleLayer
+      and M._autopilotVisionVehicleLayer.getStatusReason
+      and M._autopilotVisionVehicleLayer.getStatusReason() or nil,
     ego_color = M._vehicleColor and veh and M._vehicleColor(veh) or nil,
     ego_lights = (type(electrics_values_angelo234) == 'table' and electrics_values_angelo234.lights_state) or 0,
     ego_lowbeam = (type(electrics_values_angelo234) == 'table'
@@ -1936,12 +1970,15 @@ M.getADASStatus = function()
     end
     if graph then
       local px, py = status.vision_pose.x, status.vision_pose.y
+      local pz = status.vision_pose.gz or status.vision_pose.z or 0
       local anchor = autopilot_state.visionRoadAnchor
       if not autopilot_state.visionRoadSelection or not anchor
         or ((px - anchor.x) ^ 2 + (py - anchor.y) ^ 2) > 5 * 5
+        or math.abs(pz - (anchor.z or pz)) > 1.5
         or now - (autopilot_state.visionRoadAt or 0) > 0.75 then
-        autopilot_state.visionRoadSelection = M._visionRoadNetwork.query(graph, px, py, 150)
-        autopilot_state.visionRoadAnchor = {x = px, y = py}
+        autopilot_state.visionRoadSelection = M._visionRoadNetwork.query(
+          graph, px, py, 150, pz, status.vision_route_world)
+        autopilot_state.visionRoadAnchor = {x = px, y = py, z = pz}
         autopilot_state.visionRoadAt = now
       end
       status.autopilot_roads_total = #graph.segments
@@ -2072,6 +2109,7 @@ M.getADASStatus = function()
   -- more reliable than guessing from an object's electrics fields.
   if veh_props and status.vision_pose then
     local now = os.clock()
+    local heightReference = status.vision_route_world or status.vision_lane_world
     if not autopilot_state.visionTrafficCache
       or now - autopilot_state.visionTrafficCache.at > 0.5 then
       local lights = {}
@@ -2086,12 +2124,18 @@ M.getADASStatus = function()
         local pos = signal and signal.pos
         if pos and type(pos.x) == 'number' and type(pos.y) == 'number' then
           local dx, dy = pos.x - my_pos.x, pos.y - my_pos.y
-          if dx * dx + dy * dy < 120 * 120 and type(signal.getState) == 'function' then
+          local sameRoadLevel = not M._visionRoadNetwork
+            or M._visionRoadNetwork.matchesPath(pos, signal.dir,
+              heightReference, status.vision_pose)
+          if dx * dx + dy * dy < 120 * 120 and sameRoadLevel
+            and type(signal.getState) == 'function' then
             local ok, state_name = pcall(signal.getState, signal)
             if ok and type(state_name) == 'string'
               and state_name:lower():find('trafficlight', 1, true) then
               lights[#lights + 1] = {
                 x = pos.x, y = pos.y, z = pos.z or 0,
+                dirx = signal.dir and signal.dir.x or nil,
+                diry = signal.dir and signal.dir.y or nil,
                 state = state_name,
               }
             end
@@ -3193,7 +3237,8 @@ local function onUpdate(dt)
               my_veh,
               veh_props,
               lane_centering_system,
-              system_params and system_params.overtake_params
+              system_params and system_params.overtake_params,
+              autopilot_state.decision and autopilot_state.decision.signalStopActive or false
             )
           elseif M._overtakeAssist.isActive() then
             M._overtakeAssist.reset()
@@ -3247,20 +3292,34 @@ local function onUpdate(dt)
 
   -- Update Evasive Steering (needs obstacle data)
   if extra_utils.getPart("evasive_steering_angelo234") and M._evasive_enabled then
-    -- Get obstacle data from front sensor or obstacle AEB
-    local obstacle_dist = nil
-    local obstacle_center = nil
-    local obstacle_vel = nil
-    if sensor_state.front and sensor_state.front[3] and #sensor_state.front[3] > 0 then
-      local closest_data = sensor_state.front[3][1]
-      obstacle_dist = closest_data.distance
-      obstacle_center = closest_data.other_pos
-      obstacle_vel = closest_data.other_vel
-    end
-    local evasive_steer = M._evasive.update(dt, my_veh, veh_props, obstacle_dist, obstacle_center, obstacle_vel)
-    if math.abs(evasive_steer) > 0.01 then
-      -- Apply evasive steering override
-      my_veh:queueLuaCommand(string.format("electrics.values.steeringOverride = %.6f", evasive_steer))
+    if autopilot_system_on and autopilot_state.decision
+      and autopilot_state.decision.signalStopActive then
+      -- A queued vehicle at a red signal is a deliberate stop, not an obstacle
+      -- to steer around. Clear any already latched correction once; Evasive
+      -- Steering resumes as soon as the signal decision releases the hold.
+      if M._evasive.reset then M._evasive.reset() end
+      if not autopilot_state.evasiveSignalSuppressed then
+        my_veh:queueLuaCommand(
+          "if electrics and electrics.values then electrics.values.steeringOverride = nil end")
+      end
+      autopilot_state.evasiveSignalSuppressed = true
+    else
+      autopilot_state.evasiveSignalSuppressed = false
+      -- Get obstacle data from front sensor or obstacle AEB
+      local obstacle_dist = nil
+      local obstacle_center = nil
+      local obstacle_vel = nil
+      if sensor_state.front and sensor_state.front[3] and #sensor_state.front[3] > 0 then
+        local closest_data = sensor_state.front[3][1]
+        obstacle_dist = closest_data.distance
+        obstacle_center = closest_data.other_pos
+        obstacle_vel = closest_data.other_vel
+      end
+      local evasive_steer = M._evasive.update(dt, my_veh, veh_props, obstacle_dist, obstacle_center, obstacle_vel)
+      if math.abs(evasive_steer) > 0.01 then
+        -- Apply evasive steering override
+        my_veh:queueLuaCommand(string.format("electrics.values.steeringOverride = %.6f", evasive_steer))
+      end
     end
   end
 

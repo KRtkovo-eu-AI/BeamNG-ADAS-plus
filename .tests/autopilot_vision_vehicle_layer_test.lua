@@ -84,6 +84,21 @@ describe('autopilot vision vehicle-only RenderView', function()
       })).toEqual(false)
       expect(layer.isActive()).toEqual(false)
       expect(state.createCount).toEqual(0)
+      expect(layer.getStatusReason()).toEqual('SOTMVehicle vehicle mask is unavailable')
+    end)
+  end)
+
+  it('resolves the native vehicle mask lazily after the module loads', function()
+    withRenderView(nil, function(layer, state)
+      _G.SOTMVehicle = 16
+      expect(layer.setRect(24, 36, 800, 450)).toEqual(true)
+      expect(layer.update(1 / 60, {}, {
+        center_pos = {x = 10, y = 20, z = 1},
+        dir = {x = 0, y = 1, z = 0},
+      })).toEqual(true)
+      expect(state.createCount).toEqual(1)
+      expect(state.view.objectTypeWhitelistMask).toEqual(16)
+      expect(layer.getStatusReason()).toEqual(nil)
     end)
   end)
 end)

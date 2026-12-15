@@ -109,7 +109,47 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
           r: a.r + (b.r - a.r) * t }; }
         return [at(first), at(last)];
       }
-      function prepareRoads(roads, pose) {
+      function samplePath(path, x, y) {
+        if (!path || path.length === 0) return null;
+        var best = null;
+        for (var i = 1; i < path.length; i++) {
+          var a = path[i - 1], b = path[i];
+          var dx = b.x - a.x, dy = b.y - a.y;
+          var lenSq = dx * dx + dy * dy;
+          var t = lenSq > 1e-8 ? clamp(((x - a.x) * dx + (y - a.y) * dy) / lenSq, 0, 1) : 0;
+          var px = a.x + dx * t, py = a.y + dy * t;
+          var ox = x - px, oy = y - py, distanceSq = ox * ox + oy * oy;
+          if (!best || distanceSq < best.distanceSq) {
+            var len = Math.sqrt(lenSq);
+            best = {x: px, y: py,
+              z: (a.z || 0) + ((b.z || 0) - (a.z || 0)) * t,
+              distance: Math.sqrt(distanceSq), distanceSq: distanceSq,
+              dx: len > 1e-6 ? dx / len : 0, dy: len > 1e-6 ? dy / len : 0};
+          }
+        }
+        if (best) return best;
+        var p = path[0], px0 = x - p.x, py0 = y - p.y;
+        return {x: p.x, y: p.y, z: p.z || 0,
+          distance: Math.sqrt(px0 * px0 + py0 * py0), dx: 0, dy: 0};
+      }
+      function roadLevelMatches(z, x, y, reference) {
+        var sample = samplePath(reference, x, y);
+        if (sample && sample.distance <= 35) {
+          return Math.abs(z - sample.z) <= 3 + Math.min(1.5, sample.distance * 0.05);
+        }
+        var distance = Math.sqrt(x * x + y * y);
+        var tolerance = 3.5 + Math.min(4.5, distance * 0.025);
+        return Math.abs(z) <= tolerance;
+      }
+      function fixtureDirectionMatches(dirx, diry, x, y, pose, reference) {
+        if (!valid(dirx) || !valid(diry)) return true;
+        var sample = samplePath(reference, x, y);
+        var hx = sample && sample.distance <= 35 ? sample.dx : pose.fx;
+        var hy = sample && sample.distance <= 35 ? sample.dy : pose.fy;
+        var hl = Math.sqrt(hx * hx + hy * hy), dl = Math.sqrt(dirx * dirx + diry * diry);
+        return hl < 1e-6 || dl < 1e-6 || (hx * dirx + hy * diry) / (hl * dl) >= 0.3;
+      }
+      function prepareRoads(roads, pose, reference) {
         var visible = [];
         if (!roads) return visible;
         for (var i = 0; i < roads.length; i++) {
@@ -121,8 +161,9 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
           b.r = clamp(link.r2 || 3.5, 1.5, 18);
           a.z = valid(link.z1) && valid(pose.gz) ? link.z1 - pose.gz : 0;
           b.z = valid(link.z2) && valid(pose.gz) ? link.z2 - pose.gz : 0;
-          var midDepth = Math.max(0, (a.y + b.y) * 0.5);
-          if (Math.abs((a.z + b.z) * 0.5) > Math.max(5, midDepth * 0.055)) continue;
+          var midX = (a.x + b.x) * 0.5, midY = (a.y + b.y) * 0.5;
+          var midZ = (a.z + b.z) * 0.5;
+          if (!roadLevelMatches(midZ, midX, midY, reference)) continue;
           var clip = clipRoad(a, b);
           if (!clip) continue;
           a = clip[0]; b = clip[1];
@@ -722,7 +763,7 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         }
         ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
       }
-      function drawTraffic(pose, autopilotSignalWorld) {
+      function drawTraffic(pose, autopilotSignalWorld, reference) {
         var lights = state.vision_traffic_lights_world || [];
         for (var i = 0; i < lights.length; i++) {
           var light = lights[i];
@@ -734,10 +775,15 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
           var rel = local(light, pose);
           if (rel.y < 4 || rel.y > 135 || Math.abs(rel.x) > 42) continue;
           var groundZ = valid(light.z) ? light.z - (pose.gz || 0) : 0;
+          var hasDirection = valid(light.dirx) && valid(light.diry);
+          var dirx = hasDirection ? light.dirx * pose.rx + light.diry * pose.ry : null;
+          var diry = hasDirection ? light.dirx * pose.fx + light.diry * pose.fy : null;
+          if (!roadLevelMatches(groundZ, rel.x, rel.y, reference)
+            || !fixtureDirectionMatches(dirx, diry, rel.x, rel.y, pose, reference)) continue;
           drawTrafficLightFixture(rel, groundZ, trafficLightState(light), null);
         }
       }
-      function drawAutopilotSignal(pose) {
+      function drawAutopilotSignal(pose, reference) {
         var rel = null, groundZ = 0;
         var worldSignal = state.autopilot_signal_world;
         if (worldSignal && valid(worldSignal.x) && valid(worldSignal.y)) {
@@ -749,6 +795,7 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
           groundZ = valid(rel.z) ? rel.z : 0;
         }
         if (!rel) return;
+        if (!roadLevelMatches(groundZ, rel.x, rel.y, reference)) return;
         var kind = state.autopilot_signal_kind;
         var stateName = state.autopilot_signal_state;
         var name = String(stateName || '').toLowerCase();
@@ -868,7 +915,11 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
           [0.5, '#151618'], [1, '#171819']]);
         ctx.fillRect(0, 0, W, H);
 
-        var prepared = prepareRoads(roadData.roads, pose);
+        var laneModel = pathLocal(state.vision_lane_world, pose);
+        var lane = laneModel;
+        var route = pathLocal(state.vision_route_world, pose);
+        var reference = route.length > 1 ? route : laneModel;
+        var prepared = prepareRoads(roadData.roads, pose, reference);
         drawNetwork(prepared);
         if (!prepared.length && !(roadData.total || state.autopilot_roads_total)) {
           // No fabricated map. A quiet neutral surface until graph loads.
@@ -881,9 +932,6 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         farHaze.addColorStop(1, 'rgba(12,13,14,0)');
         ctx.fillStyle = farHaze; ctx.fillRect(0, 0, W, 125);
 
-        var laneModel = pathLocal(state.vision_lane_world, pose);
-        var lane = laneModel;
-        var route = pathLocal(state.vision_route_world, pose);
         if (lane.length < 2) lane = route;
         if (lane.length < 2) lane = nearestRoadPath(prepared);
         var zones = intersectionZones(prepared, lane);
@@ -892,8 +940,8 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         }
         drawLaneGuides(laneModel.length >= 2 ? laneModel : null, zones);
         drawLidar(pose);
-        drawTraffic(pose, state.autopilot_signal_world);
-        drawAutopilotSignal(pose);
+        drawTraffic(pose, state.autopilot_signal_world, reference);
+        drawAutopilotSignal(pose, reference);
         drawPedestrians(pose);
 
         var carList = [];
@@ -1027,6 +1075,8 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         canvas.title = 'ADAS+ Autopilot Vision: ' + (roadData.count || 0) +
           ' nearby roads / ' + (roadData.total || data.autopilot_roads_total || 0) + ' map links' +
           (valid(data.speed) ? ' / ' + Math.round(data.speed) + ' km/h' : '') +
+          (data.vision_vehicle_layer_active === true ? ' / native vehicle mesh'
+            : data.vision_vehicle_layer_reason ? ' / polygon fallback: ' + data.vision_vehicle_layer_reason : '') +
           (roadData.error || data.autopilot_roads_error
             ? ' (' + (roadData.error || data.autopilot_roads_error) + ')' : '');
         return true;

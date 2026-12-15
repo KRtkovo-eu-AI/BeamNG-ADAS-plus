@@ -222,4 +222,16 @@ assert.ok(nativeVehicleLayer.masks.length >= 2,
 assert.equal(nativeVehicleLayer.wheels.length, 0,
   'the active native layer does not draw polygon tires over BeamNG vehicle meshes');
 
+const levelFilteredSignals = renderFixture('ui/modules/apps/autopilot_vision/app.js', {
+  vision_pose: {x: 0, y: 0, z: 8, gz: 8, fx: 1, fy: 0},
+  vision_lane_world: [{x: 0, y: 0, z: 8}, {x: 120, y: 0, z: 8}],
+  vision_traffic_lights_world: [
+    {x: 30, y: 8, z: 8, dirx: 1, diry: 0, state: 'redTrafficLight'},
+    {x: 40, y: 8, z: 0, dirx: 1, diry: 0, state: 'redTrafficLight'},
+    {x: 50, y: 8, z: 8, dirx: -1, diry: 0, state: 'redTrafficLight'}
+  ]
+});
+assert.equal(levelFilteredSignals.texts.filter(call => call.text === 'RED').length, 1,
+  'the vision layer keeps only same-level signals facing the selected road direction');
+
 console.log('Autopilot Vision renderer checks passed for app.js and app.next.js');
