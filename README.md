@@ -1,9 +1,9 @@
 # Advanced Driver Assistance Systems Plus (ADAS+) for BeamNG
 
-**Version:** 3.00  
+**Version:** 3.1  
 **Author:** KRtekTM, angelo234, Henner4746  
 **First Release:** March 31, 2021  
-**Last Update:** December 14, 2026  
+**Last Update:** December 15, 2026  
 
 ---
 
@@ -225,10 +225,12 @@ On top of the base AI driver, the mod supervises the trip: it turns the indicato
 - **KRtekTM's ADAS+ mode v2.03** - December 13, 2026
 - Forum-reported bug fixes: Automatic Headlight Dimming activation (working toggle + key binding), Obstacle Collision AEB detection range and false braking in turns/on inclines, Forward AEB behavior under Autopilot, optional Lane Centering Assist sounds, Autopilot target-speed control and reverse-blocking disengage; UI apps no longer spam Lua errors when the extension getter is unavailable
 - Contributions by **Henner4746** (BeamNG.Earth road-graph fixes, virtual-LiDAR scan-cost rate limiting)
-- **KRtekTM's ADAS+ mode v3.00** - December 14, 2026 (latest)
+- **KRtekTM's ADAS+ mode v3.00** - December 14, 2026
 - Autopilot: wrong-way prevention, lane-change blinkers/caution, traffic-signal handling in all states (red/yellow/green fixtures), weather adaptation, smooth ramped speed control, intersection-deadlock recovery (creep around, reverse to free space, detour reroute), Tesla-style vision (full road network + LiDAR walls)
 - Lane Centering Assist now actually applies its PID steering as a bounded correction on top of the AI steering (previously computed only for the debug UI), runs as a subsystem under Autopilot (toggle during Autopilot switches the subsystem), and its LiDAR lane sensor is rate-limited/time-smoothed and works where road-graph nodes are missing; held lane data extrapolates along curve curvature
 - Automatic parallel parking assistant (scan -> position -> reverse arc, with debug app) and live reverse-camera frame in the Reverse Camera app
+- **KRtekTM's ADAS+ mode v3.1** - December 15, 2026 (latest)
+- Improved Autopilot traffic/elevation handling and added WebGL-independent 3D traffic rendering to Autopilot Vision.
 
 ---
 

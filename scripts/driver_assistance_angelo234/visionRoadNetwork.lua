@@ -188,6 +188,20 @@ function M.matchesPath(position, direction, reference, fallbackPose, maxDistance
   return true, sample
 end
 
+-- Vehicle poses are reported at the body centre, while road paths describe
+-- the ground plane. Compare the vehicle's estimated ground height and omit
+-- heading here: crossing traffic on the same-level junction must remain
+-- visible even when it is travelling perpendicular to the ego lane.
+function M.matchesVehicleRoadLevel(vehicleProps, reference, fallbackPose)
+  local center = vehicleProps and vehicleProps.center_pos
+  if not center then return false end
+  local x, y, centerZ = finiteNumber(center.x), finiteNumber(center.y), finiteNumber(center.z)
+  if not x or not y or not centerZ then return false end
+  local halfHeight = finiteNumber(vehicleProps.half_z) or 0.8
+  return M.matchesPath({x = x, y = y, z = centerZ - halfHeight},
+    nil, reference, fallbackPose)
+end
+
 local function segmentHeightMatches(s, x, y, z, reference)
   local vx, vy = s.x2 - s.x1, s.y2 - s.y1
   local lenSq = vx * vx + vy * vy

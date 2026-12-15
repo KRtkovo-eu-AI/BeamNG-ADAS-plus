@@ -2231,7 +2231,10 @@ M.getADASStatus = function()
         if other_props and not extra_utils.isVehicleGhost(other, other_props) then
           local rel = other_props.center_pos - my_pos
           local dist = rel:length()
-          if dist < search_radius then
+          if dist < search_radius and (not M._visionRoadNetwork
+            or type(M._visionRoadNetwork.matchesVehicleRoadLevel) ~= 'function'
+            or M._visionRoadNetwork.matchesVehicleRoadLevel(other_props,
+              status.vision_route_world or status.vision_lane_world, status.vision_pose)) then
             local local_x = rel:dot(my_right)
             local local_y = rel:dot(my_dir)
             local other_speed_kmh = other_props.speed * 3.6

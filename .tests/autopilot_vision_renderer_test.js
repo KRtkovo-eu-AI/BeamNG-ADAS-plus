@@ -11,11 +11,19 @@ const rendererFiles = [
   'ui/modules/apps/autopilot_vision/app.next.js'
 ];
 
-function renderFixture(relativePath, status) {
-  const calls = { texts: [], strokes: [], fills: [], wheels: [], masks: [], drawImages: [], tintOperations: [] };
+function renderFixture(relativePath, status, renderOptions) {
+  const options = renderOptions || {};
+  const initialWidth = options.width == null ? 800 : options.width;
+  const initialHeight = options.height == null ? 450 : options.height;
+  const calls = {
+    texts: [], strokes: [], fills: [], wheels: [], masks: [], drawImages: [],
+    tintOperations: [], transforms: [], engineLua: [], trafficFrames: [],
+    trafficRendererOptions: null, trafficDisposed: false
+  };
   let currentPath = [];
   const stateStack = [];
   let frameCallback = null;
+  let resizeObserverCallback = null;
   let directive = null;
   const gradient = { addColorStop() {} };
   function makeContext(surface) {
@@ -36,6 +44,9 @@ function renderFixture(relativePath, status) {
           alpha: target.globalAlpha,
           rect: args.slice(-4)
         });
+        if (key === 'setTransform' || key === 'translate' || key === 'scale') return (...args) => {
+          calls.transforms.push({surface: target.surface, method: key, args});
+        };
         if (key === 'fillRect') return () => {
           if (target.surface === 'offscreen') calls.tintOperations.push({
             operation: target.globalCompositeOperation,
@@ -81,21 +92,53 @@ function renderFixture(relativePath, status) {
     };
   }
   const canvas = {
-    clientWidth: 800,
-    clientHeight: 450,
-    width: 800,
-    height: 450,
-    getContext: () => context
+    clientWidth: initialWidth,
+    clientHeight: initialHeight,
+    width: initialWidth,
+    height: initialHeight,
+    getContext: () => context,
+    getBoundingClientRect() {
+      return {
+        left: options.left || 0,
+        top: options.top || 0,
+        width: this.clientWidth,
+        height: this.clientHeight
+      };
+    }
   };
   const listeners = {};
   const windowObject = {
-    devicePixelRatio: 1,
+    devicePixelRatio: options.dpr == null ? 1 : options.dpr,
     performance: {now: () => 500},
+    ResizeObserver: function (callback) {
+      resizeObserverCallback = callback;
+      this.observe = () => {};
+      this.disconnect = () => {};
+    },
     requestAnimationFrame(callback) { frameCallback = callback; return 1; },
     cancelAnimationFrame() {},
-    addEventListener() {},
-    removeEventListener() {}
+    addEventListener(name, callback) { listeners[name] = callback; },
+    removeEventListener(name, callback) {
+      if (listeners[name] === callback) delete listeners[name];
+    }
   };
+  if (relativePath.endsWith('/app.js')) {
+    windowObject.ADASTrafficRendererFactory = rendererOptions => {
+      calls.trafficRendererOptions = rendererOptions;
+      const trafficCanvas = {_adasVehicleLayer: 'three-traffic-models'};
+      return {
+        canvas: trafficCanvas,
+        render(vehicles, dpr) {
+          calls.trafficFrames.push({
+            vehicles: vehicles.map(vehicle => Object.assign({}, vehicle)),
+            dpr
+          });
+          return vehicles.length > 0;
+        },
+        dispose() { calls.trafficDisposed = true; }
+      };
+    };
+  }
   let timerId = 0;
   const sandbox = {
     angular: {
@@ -112,7 +155,7 @@ function renderFixture(relativePath, status) {
       this.width = 0;
       this.height = 0;
     },
-    bngApi: {engineLua() {}},
+    bngApi: {engineLua(source) { calls.engineLua.push(source); }},
     performance: windowObject.performance,
     setTimeout() { return ++timerId; },
     clearTimeout() {},
@@ -142,12 +185,36 @@ function renderFixture(relativePath, status) {
   assert.equal(typeof listeners.messageFromEngine, 'function', 'renderer registers engine status listener');
   listeners.messageFromEngine({}, status);
   assert.equal(typeof frameCallback, 'function', 'renderer schedules canvas frame');
-  frameCallback(1000);
+  function drawNextFrame(now) {
+    const callback = frameCallback;
+    frameCallback = null;
+    if (callback) callback(now);
+  }
+  drawNextFrame(1000);
+  if (options.resizeTo) {
+    canvas.clientWidth = options.resizeTo.width;
+    canvas.clientHeight = options.resizeTo.height;
+    if (options.resizeTo.dpr != null) windowObject.devicePixelRatio = options.resizeTo.dpr;
+    if (resizeObserverCallback) resizeObserverCallback();
+    else if (listeners.resize) listeners.resize();
+    drawNextFrame(1040);
+  }
+  calls.canvas = canvas;
   return calls;
 }
 
 const pose = {x: 0, y: 0, z: 0, gz: 0, fx: 0, fy: 1};
 const lane = [{x: 0, y: 5, z: 0}, {x: 0, y: 15, z: 0}, {x: 0, y: 35, z: 0}];
+function assertWhiteTrafficPaint(calls, label) {
+  const paints = calls.fills.map(String).filter(style => /^rgb\(/.test(style));
+  assert.ok(paints.length > 0, `${label} draws traffic body paint`);
+  assert.ok(paints.every(style => {
+    const channels = style.match(/\d+/g).map(Number);
+    return channels.length === 3 && channels[0] === channels[1] && channels[1] === channels[2];
+  }), `${label} uses neutral white/gray shading instead of vehicle paint colors`);
+  assert.ok(paints.some(style => Number(style.match(/\d+/g)[0]) >= 240),
+    `${label} includes a bright white body surface`);
+}
 for (const file of rendererFiles) {
   const currentApp = file.endsWith('/app.js');
   const calls = renderFixture(file, {
@@ -280,28 +347,93 @@ for (const file of rendererFiles) {
 
   const oncoming = renderFixture(file, {
     vision_pose: pose,
+    ego_color: {r: 255, g: 255, b: 255},
+    vision_vehicle_layer_active: false,
     nearby_vehicles: [{id: 'oncoming', x: 0, y: 24, z: 0,
       heading: -1, hl: 0, len: 4.5, wid: 1.9, hei: 1.5,
       color: {r: 170, g: 175, b: 180}, lights: true, brake: false}]
   });
   if (currentApp) {
     assert.equal(oncoming.wheels.length, 0,
-      `${file} does not synthesize geometric traffic cars when native meshes are unavailable`);
+      `${file} no longer paints 2D geometric cars`);
+    const trafficFrame = oncoming.trafficFrames[oncoming.trafficFrames.length - 1];
+    assert.equal(trafficFrame.vehicles.length, 1,
+      `${file} sends detected traffic to the 3D model renderer`);
+    assert.equal(trafficFrame.vehicles[0].id, 'oncoming',
+      `${file} keeps the live vehicle id on the 3D model instance`);
+    assert.ok(Math.abs(trafficFrame.vehicles[0].angle - Math.PI) < 1e-9,
+      `${file} rotates the 3D model to face oncoming traffic`);
+    assert.equal(trafficFrame.vehicles[0].x, 0,
+      `${file} positions the 3D model at the vehicle's lateral offset`);
+    assert.equal(trafficFrame.vehicles[0].y, 24,
+      `${file} positions the 3D model at the vehicle's forward distance`);
+    assert.equal(trafficFrame.vehicles[0].len, 4.5,
+      `${file} scales the 3D model from live vehicle dimensions`);
+    assert.equal(Object.prototype.hasOwnProperty.call(trafficFrame.vehicles[0], 'color'), false,
+      `${file} does not pass the game's paint color into 3D traffic rendering`);
   } else {
     assert.ok(oncoming.fills.includes('#e3e4d7'),
       `${file} keeps front lights on for oncoming traffic vehicles`);
+    assertWhiteTrafficPaint(oncoming, file);
+  }
+
+  const sameLevelTraffic = {
+    vision_pose: {x: 0, y: 0, z: 8.8, gz: 8, fx: 1, fy: 0},
+    ego_color: {r: 255, g: 255, b: 255},
+    vision_lane_world: [{x: 0, y: 0, z: 8}, {x: 100, y: 0, z: 8}],
+    nearby_vehicles: [{id: 'crossing-on-bridge', x: 0, y: 20, z: 8.75,
+      heading: 0, hl: 1, len: 4.5, wid: 1.9, hei: 1.5}]
+  };
+  const sameLevelOnly = renderFixture(file, sameLevelTraffic);
+  const bridgeAndUnderpass = renderFixture(file, {
+    ...sameLevelTraffic,
+    nearby_vehicles: sameLevelTraffic.nearby_vehicles.concat([
+      {id: 'under-bridge', x: 0, y: 20, z: 0.75,
+        heading: 0, hl: 1, len: 4.5, wid: 1.9, hei: 1.5}
+    ])
+  });
+  if (currentApp) {
+    const sameLevelFrame = sameLevelOnly.trafficFrames[sameLevelOnly.trafficFrames.length - 1];
+    const filteredFrame = bridgeAndUnderpass.trafficFrames[bridgeAndUnderpass.trafficFrames.length - 1];
+    assert.equal(sameLevelFrame.vehicles.length, 1,
+      `${file} keeps same-level crossing traffic visible in 3D`);
+    assert.ok(Math.abs(sameLevelFrame.vehicles[0].angle - Math.PI / 2) < 1e-9,
+      `${file} rotates a crossing vehicle to its live perpendicular heading`);
+    assert.equal(filteredFrame.vehicles.length, sameLevelFrame.vehicles.length,
+      `${file} omits an underpass model even when it shares the bridge's x/y position`);
+  } else {
+    assert.equal(bridgeAndUnderpass.wheels.length, sameLevelOnly.wheels.length,
+      `${file} omits an underpass vehicle even when it shares the bridge's x/y position`);
   }
 }
 
 function mainVehicleLayers(calls) {
   return calls.drawImages.filter(call => call.surface === 'main').map(call => {
     const source = String(call.source || '');
+    if (source === 'three-traffic-models') return null;
     if (source.includes('fsd_white_sedan_transparent.png')) return 'base';
     if (source.includes('fsd_svetla_rozsvicena_predni.png')) return 'frontLights';
     if (source.includes('fsd_svetla_rozsvicena.png')) return 'rearLights';
     if (source === 'tinted-body') return 'body';
     return source;
-  });
+  }).filter(Boolean);
+}
+
+function lastTransform(calls, method) {
+  const matches = calls.transforms.filter(call => call.surface === 'main' && call.method === method);
+  return matches[matches.length - 1];
+}
+
+function assertContainedScene(calls, width, height, label) {
+  const transform = lastTransform(calls, 'scale');
+  assert.ok(transform, `${label} applies a scene scale`);
+  const scale = Math.min(width / 800, height / 450);
+  assert.ok(Math.abs(transform.args[0] - scale) < 1e-9,
+    `${label} uses a stable contain scale for the full 16:9 scene`);
+  assert.ok((width - 800 * scale) / 2 >= -1e-9,
+    `${label} does not crop the scene horizontally`);
+  assert.ok((height - 450 * scale) / 2 >= -1e-9,
+    `${label} does not crop the scene vertically`);
 }
 
 const egoUnlitSprite = renderFixture('ui/modules/apps/autopilot_vision/app.js', {
@@ -331,6 +463,10 @@ const litLayerRects = egoLitSprite.drawImages
   .map(call => call.rect);
 assert.equal(new Set(litLayerRects.map(rect => JSON.stringify(rect))).size, 1,
   'all 800x650 ego PNG layers use the same destination rectangle');
+const egoSpriteRect = egoLitSprite.drawImages.find(call => call.surface === 'main'
+  && String(call.source).includes('fsd_white_sedan_transparent.png')).rect;
+assert.ok(egoSpriteRect[1] >= 0 && egoSpriteRect[1] + egoSpriteRect[3] <= 450 - 6,
+  'the full ego sprite stays inside the virtual canvas with a bottom safety margin');
 
 const egoBooleanLights = renderFixture('ui/modules/apps/autopilot_vision/app.js', {
   vision_pose: pose,
@@ -357,12 +493,20 @@ const nativeVehicleLayer = renderFixture('ui/modules/apps/autopilot_vision/app.j
   nearby_vehicles: [{id: 'nearby', x: 0, y: 24, z: 0,
     heading: 1, hl: 0, len: 4.5, wid: 1.9, hei: 1.5}]
 });
-assert.equal(nativeVehicleLayer.masks.length, 1,
-  'the active native layer punches a hole for traffic meshes while the ego stays on its PNG sprite');
+assert.equal(nativeVehicleLayer.masks.length, 0,
+  'the app does not reveal colored native vehicle meshes underneath its white traffic layer');
 assert.equal(nativeVehicleLayer.wheels.length, 0,
-  'the active native layer does not draw polygon tires over vehicle meshes');
+  'the app does not draw any geometric fallback when stale native-layer status says active');
+assert.equal(nativeVehicleLayer.trafficFrames[0].vehicles.length, 1,
+  'the 3D renderer receives traffic regardless of the legacy native-layer flag');
 assert.deepEqual(mainVehicleLayers(nativeVehicleLayer), ['base', 'body'],
-  'the ego PNG stays on top even while native traffic meshes are active');
+  'the ego PNG stays on top of the composited 3D traffic layer');
+const trafficImageIndex = nativeVehicleLayer.drawImages.findIndex(call =>
+  call.source === 'three-traffic-models');
+const egoImageIndex = nativeVehicleLayer.drawImages.findIndex(call =>
+  String(call.source).includes('fsd_white_sedan_transparent.png'));
+assert.ok(trafficImageIndex >= 0 && egoImageIndex > trafficImageIndex,
+  '3D traffic is composited before the unchanged ego vehicle layers');
 
 const levelFilteredSignals = renderFixture('ui/modules/apps/autopilot_vision/app.js', {
   vision_pose: {x: 0, y: 0, z: 8, gz: 8, fx: 1, fy: 0},
@@ -376,4 +520,89 @@ const levelFilteredSignals = renderFixture('ui/modules/apps/autopilot_vision/app
 assert.equal(levelFilteredSignals.texts.filter(call => call.text === 'RED').length, 1,
   'the vision layer keeps only same-level signals facing the selected road direction');
 
-console.log('Autopilot Vision renderer checks passed for layered ego assets and legacy renderer fixtures');
+const responsiveStatus = {
+  vision_pose: pose,
+  ego_len: 4.5, ego_wid: 1.9,
+  ego_color: {r: 34, g: 128, b: 210}
+};
+for (const size of [
+  {width: 540, height: 360, dpr: 1}, // narrow, previously cropped by cover scaling
+  {width: 810, height: 450, dpr: 1}, // just below the former 1.9 aspect-ratio switch
+  {width: 900, height: 450, dpr: 1}, // just above that switch
+  {width: 360, height: 600, dpr: 1.5} // portrait
+]) {
+  const responsive = renderFixture('ui/modules/apps/autopilot_vision/app.js', responsiveStatus, size);
+  assertContainedScene(responsive, size.width, size.height,
+    `${size.width}x${size.height} responsive viewport`);
+  const baseImage = responsive.drawImages.find(call => call.surface === 'main'
+    && String(call.source).includes('fsd_white_sedan_transparent.png'));
+  assert.ok(baseImage.rect[1] + baseImage.rect[3] <= 450 - 6,
+    `${size.width}x${size.height} keeps the ego sprite clear of the canvas edge`);
+}
+
+const resizedRenderer = renderFixture('ui/modules/apps/autopilot_vision/app.js', responsiveStatus, {
+  width: 800,
+  height: 450,
+  dpr: 1,
+  resizeTo: {width: 540, height: 360, dpr: 2}
+});
+assertContainedScene(resizedRenderer, 540, 360, 'live resized viewport');
+assert.equal(resizedRenderer.canvas.width, 1080,
+  'a ResizeObserver update resizes the high-DPI canvas backing width');
+assert.equal(resizedRenderer.canvas.height, 720,
+  'a ResizeObserver update resizes the high-DPI canvas backing height');
+assert.equal(resizedRenderer.trafficFrames[resizedRenderer.trafficFrames.length - 1].dpr, 2,
+  'the 3D traffic renderer follows the resized high-DPI canvas');
+assert.ok(resizedRenderer.engineLua.includes(
+  'extensions.driver_assistance_angelo234.setAutopilotVisionViewRect(0,56,1080,608)'),
+'a live resize immediately keeps the native vehicle layer fitted to the same 16:9 viewport');
+
+const trafficRendererSource = fs.readFileSync(
+  path.join(root, 'ui/modules/apps/autopilot_vision/traffic3d.js'), 'utf8');
+const activeRendererSource = fs.readFileSync(
+  path.join(root, 'ui/modules/apps/autopilot_vision/app.js'), 'utf8');
+assert.doesNotMatch(activeRendererSource, /drawTrafficVehicleFallback/,
+  'the active renderer has no polygon-car fallback');
+assert.match(activeRendererSource, /trafficRenderer\.render\(vehicles, view\.dpr\)/,
+  'the active renderer sends filtered vehicle poses into the software model renderer');
+assert.match(trafficRendererSource, /assets\/ferrari\.glb/,
+  'the Canvas2D renderer loads the repository Ferrari model locally');
+assert.match(trafficRendererSource, /DRACOLoader\.setDecoderPath/,
+  'the 3D renderer configures the included local Draco decoder');
+assert.match(trafficRendererSource, /if \(name === 'body'\) return ROLE\.BODY/,
+  'the Ferrari body triangles receive neutral white shading');
+assert.match(trafficRendererSource, /canvas\.getContext\('2d'\)/,
+  'the 3D model is rendered through a WebGL-free Canvas2D context');
+assert.doesNotMatch(trafficRendererSource, /WebGLRenderer|createTrafficContext/,
+  'traffic rendering does not request a WebGL context that BeamNG CEF cannot create');
+assert.doesNotMatch(activeRendererSource, /window\.WebGLRenderingContext|window\.WebGL2RenderingContext/,
+  'the app loads traffic rendering even when CEF exposes no WebGL contexts');
+assert.match(trafficRendererSource, /position\.getX\(sourceIndex\)/,
+  'the renderer projects triangle geometry decoded from the Ferrari GLB');
+assert.match(trafficRendererSource, /Math\.max\(size\.x, size\.y, size\.z\) \/ 48/,
+  'the software renderer simplifies dense GLB meshes to a screen-appropriate level of detail');
+assert.match(trafficRendererSource, /const cos = Math\.cos\(angle\), sin = Math\.sin\(angle\)/,
+  'the 3D model projection follows each vehicle\'s live heading');
+assert.match(trafficRendererSource, /settings\.horizon \+ \(settings\.cameraHeight - worldY0\) \* scale0/,
+  'the software projection matches the existing Canvas camera centre');
+const glbPath = path.join(root, 'ui/modules/apps/autopilot_vision/assets/ferrari.glb');
+const glb = fs.readFileSync(glbPath);
+assert.equal(glb.toString('ascii', 0, 4), 'glTF', 'the vendored vehicle asset is a valid GLB');
+const jsonLength = glb.readUInt32LE(12);
+const glbMetadata = JSON.parse(glb.toString('utf8', 20, 20 + jsonLength));
+assert.ok(glbMetadata.extensionsRequired.includes('KHR_draco_mesh_compression'),
+  'the local model retains its compressed mesh data and uses the vendored decoder');
+for (const relativePath of [
+  'ui/modules/apps/autopilot_vision/vendor/three.module.js',
+  'ui/modules/apps/autopilot_vision/vendor/GLTFLoader.js',
+  'ui/modules/apps/autopilot_vision/vendor/DRACOLoader.js',
+  'ui/modules/apps/autopilot_vision/vendor/draco/draco_decoder.js',
+  'ui/modules/apps/autopilot_vision/vendor/draco/draco_decoder.wasm',
+  'ui/modules/apps/autopilot_vision/vendor/draco/draco_wasm_wrapper.js',
+  'ui/modules/apps/autopilot_vision/assets/ferrari_ao.png'
+]) {
+  assert.ok(fs.existsSync(path.join(root, relativePath)),
+    `the 3D renderer dependency exists locally: ${relativePath}`);
+}
+
+console.log('Autopilot Vision 3D traffic, ego-layer, elevation-filter, and legacy fixture checks passed');
