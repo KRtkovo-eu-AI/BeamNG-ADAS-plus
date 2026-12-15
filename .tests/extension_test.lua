@@ -204,4 +204,184 @@ describe('extension', function()
 
     expect(aeb_called).toEqual(0)
   end)
+
+  it('keeps the native vision vehicle layer updated while Vehicle Lua data is pending', function()
+    local captured_veh, captured_props
+    local props = {
+      center_pos = {x = 4, y = 8, z = 1},
+      dir = {x = 0, y = 1, z = 0},
+      half_z = 0.8,
+    }
+    local veh = {queueLuaCommand = function() end}
+    local modules = {
+      extraUtils = {
+        beginFrame = function() end,
+        getVehicleProperties = function() return props end,
+      },
+      sensorSystem = {},
+      forwardCollisionMitigationSystem = {},
+      reverseCollisionMitigationSystem = {},
+      accSystem = {},
+      hillStartAssistSystem = {},
+      autoHeadlightSystem = {},
+      logger = {},
+      obstacleBrakingSystem = {},
+      laneCenteringAssistSystem = {},
+      virtualLidar = {},
+      driftProximity = {},
+      lidarPcdPublisher = {
+        configure = function() end,
+        setEnabled = function() end,
+      },
+      lidarPcdStreamServer = {
+        update = function() end,
+        isRunning = function() return false end,
+        start = function() return true end,
+        stop = function() end,
+      },
+      trafficSignRecognition = {},
+      drivingProfiles = {},
+      evasiveSteering = {},
+      autoParkAssist = {},
+      overtakeAssist = {},
+      visionRoadNetwork = {},
+      autopilotAssist = {},
+      inputActionRegistration = {register = function() end},
+      autopilotVisionVehicleLayer = {
+        update = function(_, player_veh, vehicle_props)
+          captured_veh, captured_props = player_veh, vehicle_props
+        end,
+      },
+    }
+    for name, module in pairs(modules) do
+      package.loaded['scripts/driver_assistance_angelo234/' .. name] = module
+    end
+    package.loaded['controlSystems'] = {}
+    _G.be = {getPlayerVehicle = function() return veh end}
+    _G.newExponentialSmoothing = function() return {get = function(_, value) return value end} end
+    _G.electrics_values_angelo234 = nil
+
+    local extension = require('scripts/driver_assistance_angelo234/extension')
+    extension._setFrontLidarThread(nil)
+    extension.onUpdate(0.1) -- the Vehicle Lua payload is still nil on first fetch
+
+    expect(captured_veh).toEqual(veh)
+    expect(captured_props).toEqual(props)
+  end)
+
+  it('publishes the live ego vehicle light mode from electrics', function()
+    local live_electrics = {
+      lights_state = 2, lowbeam = false, highbeam = true,
+      brake = 0, brakelights = false,
+    }
+    local veh = {
+      getElectrics = function() return live_electrics end,
+    }
+    local modules = {
+      extraUtils = {
+        getPart = function() return false end,
+        getVehicleProperties = function() return nil end,
+      },
+      sensorSystem = {},
+      forwardCollisionMitigationSystem = {},
+      reverseCollisionMitigationSystem = {},
+      accSystem = {},
+      hillStartAssistSystem = {},
+      autoHeadlightSystem = {},
+      logger = {},
+      obstacleBrakingSystem = {},
+      laneCenteringAssistSystem = {},
+      virtualLidar = {},
+      driftProximity = {},
+      lidarPcdPublisher = {
+        configure = function() end,
+        setEnabled = function() end,
+      },
+      lidarPcdStreamServer = {stop = function() end},
+      trafficSignRecognition = {
+        getDisplaySpeedLimit = function() return nil end,
+        getSpeedLimit = function() return nil end,
+        isSpeedLimitActive = function() return false end,
+        getSpeedLimitSource = function() return nil end,
+      },
+      drivingProfiles = {getProfileLabel = function() return 'Comfort' end},
+      autoParkAssist = {
+        isActive = function() return false end,
+        getState = function() return 'idle' end,
+        getStatusText = function() return '' end,
+      },
+      overtakeAssist = {
+        getState = function() return 'idle' end,
+        isActive = function() return false end,
+        getDirection = function() return nil end,
+      },
+      visionRoadNetwork = {},
+      autopilotAssist = {},
+      inputActionRegistration = {},
+      autopilotVisionVehicleLayer = {
+        isActive = function() return false end,
+      },
+    }
+    for name, module in pairs(modules) do
+      package.loaded['scripts/driver_assistance_angelo234/' .. name] = module
+    end
+    package.loaded['controlSystems'] = {}
+    _G.be = {getPlayerVehicle = function() return veh end}
+    _G.newExponentialSmoothing = function() return {get = function(_, value) return value end} end
+    -- A fresh Vehicle-Lua lights_state must override a conflicting GE value.
+    local cached_lights = {lights_state = 0, lowbeam = 1, highbeam = 1}
+    _G.electrics_values_angelo234 = cached_lights
+    _G.electrics_values_received_at_angelo234 = os.clock()
+
+    local extension = require('scripts/driver_assistance_angelo234/extension')
+    local status = extension.getADASStatus()
+
+    expect(status.ego_lights).toEqual(0)
+    expect(status.ego_lowbeam).toEqual(0)
+    expect(status.ego_highbeam).toEqual(0)
+    expect(status.ego_lights_on).toEqual(false)
+    cached_lights.lights_state = 1
+    _G.electrics_values_received_at_angelo234 = os.clock()
+    status = extension.getADASStatus()
+    expect(status.ego_lights).toEqual(1)
+    expect(status.ego_lowbeam).toEqual(1)
+    expect(status.ego_highbeam).toEqual(0)
+    expect(status.ego_lights_on).toEqual(true)
+    cached_lights.lights_state = 2
+    _G.electrics_values_received_at_angelo234 = os.clock()
+    status = extension.getADASStatus()
+    expect(status.ego_lights).toEqual(2)
+    expect(status.ego_lowbeam).toEqual(0)
+    expect(status.ego_highbeam).toEqual(1)
+    expect(status.ego_lights_on).toEqual(true)
+    expect(status.ego_brakelights).toEqual(0)
+
+    -- An explicit off mode wins over stale beam/brakelight flags.
+    cached_lights.lights_state = 0
+    cached_lights.brakelights = 1
+    _G.electrics_values_received_at_angelo234 = os.clock()
+    status = extension.getADASStatus()
+    expect(status.ego_lights_on).toEqual(false)
+
+    -- A fresh response that has not yet been decoded by onUpdate is still
+    -- parsed by the status request, and the canonical mode beats stale GE data.
+    local decoded_lights = {lights_state = 1, lowbeam = true}
+    _G.electrics_values_angelo234 = 'cached-electrics-json'
+    _G.electrics_values_received_at_angelo234 = os.clock()
+    _G.jsonDecode = function(value)
+      if value == 'cached-electrics-json' then return decoded_lights end
+      return nil
+    end
+    status = extension.getADASStatus()
+    expect(status.ego_lights).toEqual(1)
+    expect(status.ego_lights_on).toEqual(true)
+
+    -- Once that cache expires, the live GE state is used instead.
+    live_electrics.lights_state = 0
+    live_electrics.highbeam = false
+    _G.electrics_values_received_at_angelo234 = os.clock() - 1
+    status = extension.getADASStatus()
+    expect(status.ego_lights).toEqual(0)
+    expect(status.ego_lights_on).toEqual(false)
+  end)
 end)

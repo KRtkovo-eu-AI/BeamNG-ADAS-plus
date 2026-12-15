@@ -684,6 +684,29 @@ local function checkSignal(veh, props, route)
     if not data.active then return nil end
   end
 
+  -- A red stop is latched while the vehicle waits so a junction-road lookup
+  -- cannot drop the stop line. The latch must not freeze its color: the
+  -- signal can change while we are stopped and its node entry may disappear
+  -- for several frames. Refresh the live instance before any synthetic result
+  -- is built; otherwise the cached red would keep commanding a hold forever.
+  local function refreshCachedSignal(src)
+    if not src or not src.instance or type(ts.getSignalByName) ~= 'function' then return nil end
+    local ok, stateName = pcall(function()
+      local instance = ts.getSignalByName(src.instance)
+      if instance and instance.getState then return instance:getState() end
+    end)
+    if not ok or type(stateName) ~= 'string' or stateName == '' then return nil end
+    src.state = stateName
+    src.kind = stateName == 'none' and 'go' or signalKindFromState(stateName, src.action)
+    return src.kind
+  end
+
+  local activeStopKind = refreshCachedSignal(S.activeStop)
+  refreshCachedSignal(S.lastSignal)
+  if S.activeStop and activeStopKind and activeStopKind ~= 'stop' then
+    S.activeStop = nil
+  end
+
   local okMap, mapSignals = pcall(ts.getMapNodeSignals)
   if not okMap or type(mapSignals) ~= 'table' then return nil end
 
@@ -771,15 +794,23 @@ local function checkSignal(veh, props, route)
             end
             if isNum(relDist) and (aheadDot == nil or aheadDot > 0.3 or relDist >= 0) then
               local stateName = entry.state
+              local liveStateRead = false
               if instance and instance.getState then
                 local ok, st = pcall(function() return instance:getState() end)
-                if ok and type(st) == 'string' then stateName = st end
+                if ok and type(st) == 'string' and st ~= '' then
+                  stateName = st
+                  liveStateRead = true
+                end
               end
-              local kind = signalKindFromState(stateName, entry.action)
+              local kind = liveStateRead and stateName == 'none' and 'go'
+                or signalKindFromState(stateName, entry.action)
               local stopDist = -relDist
               local posCopy = copyPos(entry.pos, instance and instance.pos)
               if posCopy then
-                S.lastSignal = { instance = entry.instance, pos = posCopy, state = stateName, kind = kind }
+                S.lastSignal = {
+                  instance = entry.instance, pos = posCopy, state = stateName,
+                  kind = kind, action = entry.action,
+                }
               end
               if relDist >= 0 then
                 -- Stop line just passed: information-only fixture (no braking),
@@ -800,8 +831,9 @@ local function checkSignal(veh, props, route)
                     instance = entry.instance,
                     pos = posCopy,
                     state = stateName,
+                    action = entry.action,
                   }
-                elseif kind == 'go' and S.activeStop and S.activeStop.instance == entry.instance then
+                elseif S.activeStop and S.activeStop.instance == entry.instance then
                   S.activeStop = nil
                 end
                 local latch = S.briefStops[entry.instance]

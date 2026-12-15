@@ -57,6 +57,9 @@ local function ensureView()
     rv.renderEditorGizmo = false
     rv.renderShadows = true
     rv.usePostEffects = true
+    -- RenderViews otherwise inherit only the default view bit. Match the
+    -- standard in-game vehicle preview so player and traffic meshes are kept.
+    if type(rv.maskSet) == 'function' then rv:maskSet(1) end
     rv.objectTypeWhitelistMask = vehicleMask
     rv.objectTypeBlacklistMask = 0
     rv.shadowCasterObjectTypeWhitelistMask = vehicleMask
@@ -155,7 +158,9 @@ function M.update(_dt, veh, props)
   local cameraDir = vec3(fx * cosPitch, fy * cosPitch, -sinPitch)
   local cameraRot = quatFromDir(cameraDir, vec3(0, 0, 1))
 
-  local scale = math.min(1, MAX_RENDER_WIDTH / rect.w, MAX_RENDER_HEIGHT / rect.h)
+  -- Supersample small app tiles instead of making the native vehicle mesh
+  -- look like a jagged flat icon at its final on-screen size.
+  local scale = math.min(2, MAX_RENDER_WIDTH / rect.w, MAX_RENDER_HEIGHT / rect.h)
   local width = math.max(2, math.floor(rect.w * scale + 0.5))
   local height = math.max(2, math.floor(rect.h * scale + 0.5))
   if viewSize.w ~= width or viewSize.h ~= height then

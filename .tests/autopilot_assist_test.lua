@@ -532,6 +532,62 @@ describe('autopilotAssist green signal reporting', function()
     expect(green.signalStopActive).toEqual(false)
   end)
 
+  it('releases a latched red hold when the live signal turns green and leaves the current map entry', function()
+    local signalState = 'redTrafficLight'
+    local signalListed = true
+    local instance = {
+      pos = {x = 20, y = 0, z = 0},
+      dir = {x = 1, y = 0, z = 0},
+      getVehPlacement = function() return {dot = 1, dist = 20, relDist = -3} end,
+      getState = function() return signalState end,
+    }
+    local gm = {
+      routePlanner = {
+        path = {
+          {pos = {x = 0, y = 0, z = 0}, distToTarget = 130},
+          {pos = {x = 60, y = 0, z = 0}, wp = 'wp_a'},
+          {pos = {x = 120, y = 0, z = 0}, wp = 'wp_b'},
+          {pos = {x = 130, y = 0, z = 0}, fixed = true},
+        },
+        getNextFixedWP = function() return {x = 130, y = 0, z = 0} end,
+      },
+      getTargetPos = function() return {x = 130, y = 0, z = 0} end,
+    }
+    local m = load({
+      groundMarkers = gm,
+      roadN1 = 'roadA', roadN2 = 'roadB',
+      trafficSignals = {
+        getData = function() return {active = true} end,
+        getMapNodeSignals = function()
+          if not signalListed then return {} end
+          return {roadA = {roadB = {{instance = 'latchedSig', action = 2,
+            state = 'redTrafficLight', pos = instance.pos}}}}
+        end,
+        getSignalByName = function() return instance end,
+      },
+    })
+    local veh = {getID = function() return 1 end, queueLuaCommand = function() end}
+    local props = {
+      center_pos = {x = 0, y = 0, z = 0}, dir = {x = 1, y = 0, z = 0},
+      dir_right = {x = 0, y = -1, z = 0}, speed = 0, half_z = 0.8,
+    }
+
+    local red = m.update(0.15, {veh = veh, props = props})
+    expect(red.signalStopActive).toEqual(true)
+    expect(red.hold).toEqual(true)
+
+    -- The vehicle is stationary, the graph lookup drops this signal, and its
+    -- controller changes independently. The red latch must query the instance.
+    signalListed = false
+    signalState = 'greenTrafficLight'
+    local green = m.update(0.15, {veh = veh, props = props})
+    expect(green.signal ~= nil).toEqual(true)
+    expect(green.signal.kind).toEqual('go')
+    expect(green.signal.state).toEqual('greenTrafficLight')
+    expect(green.signalStopActive).toEqual(false)
+    expect(green.hold).toEqual(false)
+  end)
+
   it('brakes to a stopped lead vehicle only while a stop signal is active', function()
     local signalState = 'redTrafficLight'
     local instance = {

@@ -25,7 +25,9 @@ local function withRenderView(vehicleMask, fn)
     getOrCreateView = function(_, name)
       state.createCount = state.createCount + 1
       expect(name).toEqual('adas_autopilot_vision_vehicles')
-      state.view = state.view or {}
+      state.view = state.view or {
+        maskSet = function(_, mask) state.renderViewMask = mask end,
+      }
       return state.view
     end,
     getView = function() return {currentExposure = 1} end,
@@ -59,6 +61,7 @@ describe('autopilot vision vehicle-only RenderView', function()
       expect(layer.update(1 / 60, {}, props)).toEqual(true)
       expect(layer.isActive()).toEqual(true)
       expect(state.view.objectTypeWhitelistMask).toEqual(8)
+      expect(state.renderViewMask).toEqual(1)
       expect(state.view.objectTypeBlacklistMask).toEqual(0)
       expect(state.view.shadowCasterObjectTypeWhitelistMask).toEqual(8)
       expect(state.view.clearColor.a).toEqual(0)
@@ -66,6 +69,8 @@ describe('autopilot vision vehicle-only RenderView', function()
       expect(state.view.compositeRect.y).toEqual(36)
       expect(state.view.compositeRect.w).toEqual(800)
       expect(state.view.compositeRect.h).toEqual(450)
+      expect(state.view.resolution.x).toEqual(1280)
+      expect(state.view.resolution.y).toEqual(720)
       expect(state.camera[1]).toEqual('adas_autopilot_vision_vehicles')
 
       expect(layer.setRect(0, 0, 0, 0)).toEqual(false)

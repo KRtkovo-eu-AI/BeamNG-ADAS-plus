@@ -13,6 +13,19 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
       // rear-above view (ego rear edge reaches the bottom of a 16:9 canvas).
       var BACK = 34, FOCAL = 1150, CAMERA_HEIGHT = 11.4, HORIZON = 38;
       var state = {};
+      var vehicleAssetPath = '/ui/modules/apps/autopilot_vision/assets/';
+      function loadVehicleImage(filename) {
+        var image = new Image();
+        image.src = vehicleAssetPath + filename;
+        return image;
+      }
+      var vehicleImages = {
+        base: loadVehicleImage('fsd_white_sedan_transparent.png'),
+        rearLights: loadVehicleImage('fsd_svetla_rozsvicena.png'),
+        frontLights: loadVehicleImage('fsd_svetla_rozsvicena_predni.png'),
+        body: loadVehicleImage('fsd_sedan_body.png')
+      };
+      var egoBodyTintCanvas = null, egoBodyTintContext = null, egoBodyTintKey = null;
       var roadData = {roads: [], count: 0, total: 0, error: null};
       var oldPose = null, newPose = null, poseReceivedAt = 0, poseInterval = 110;
       var oldCars = {}, newCars = {};
@@ -72,18 +85,6 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         ctx.beginPath();
         ctx.moveTo(pts[0].x, pts[0].y);
         for (var i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
-        ctx.closePath(); ctx.fill();
-      }
-      function rounded(pts, fill) {
-        ctx.fillStyle = fill;
-        ctx.beginPath();
-        var n = pts.length;
-        var last = pts[n - 1], first = pts[0];
-        ctx.moveTo((last.x + first.x) * 0.5, (last.y + first.y) * 0.5);
-        for (var i = 0; i < n; i++) {
-          var p = pts[i], q = pts[(i + 1) % n];
-          ctx.quadraticCurveTo(p.x, p.y, (p.x + q.x) * 0.5, (p.y + q.y) * 0.5);
-        }
         ctx.closePath(); ctx.fill();
       }
       function gradient(stops) {
@@ -394,19 +395,6 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         stripe(path, width * 0.5, guide, 0.045, false, zones);
       }
 
-      function rgbaColor(color, factor) {
-        var base = color || {r: 161, g: 165, b: 171};
-        var r = valid(base.r) ? base.r : 160;
-        var g = valid(base.g) ? base.g : 160;
-        var b = valid(base.b) ? base.b : 160;
-        if (Math.max(r, g, b) <= 1) { r *= 255; g *= 255; b *= 255; }
-        return 'rgb(' + Math.round(clamp(r * factor + 4, 0, 255)) + ',' +
-          Math.round(clamp(g * factor + 4, 0, 255)) + ',' +
-          Math.round(clamp(b * factor + 4, 0, 255)) + ')';
-      }
-      function blend(a, b, t) {
-        return {x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t};
-      }
       function convexHull(points) {
         var sorted = points.filter(function (p) {
           return p && valid(p.x) && valid(p.y);
@@ -461,183 +449,148 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         ctx.restore();
         return true;
       }
-      function drawVehicle(x, y, ang, length, width, height, paint, lights, highlight, groundZ, showBothEnds) {
+      function imageReady(image) {
+        return !!(image && image.complete && (image.naturalWidth || image.width) > 0
+          && (image.naturalHeight || image.height) > 0);
+      }
+      function paintRgb(color) {
+        var rgb = [color && Number(color.r), color && Number(color.g), color && Number(color.b)];
+        for (var i = 0; i < rgb.length; i++) {
+          if (!valid(rgb[i])) rgb[i] = 255;
+        }
+        if (Math.max(rgb[0], rgb[1], rgb[2]) <= 1) {
+          rgb[0] *= 255; rgb[1] *= 255; rgb[2] *= 255;
+        }
+        for (var j = 0; j < rgb.length; j++) rgb[j] = Math.round(clamp(rgb[j], 0, 255));
+        return rgb;
+      }
+      function getTintedEgoBody(paint) {
+        var image = vehicleImages.body;
+        if (!imageReady(image)) return null;
+        var width = image.naturalWidth || image.width;
+        var height = image.naturalHeight || image.height;
+        if (!egoBodyTintCanvas) {
+          egoBodyTintCanvas = document.createElement('canvas');
+          egoBodyTintCanvas._adasVehicleLayer = 'tinted-body';
+          egoBodyTintContext = egoBodyTintCanvas.getContext('2d');
+        }
+        if (!egoBodyTintContext) return null;
+        if (egoBodyTintCanvas.width !== width || egoBodyTintCanvas.height !== height) {
+          egoBodyTintCanvas.width = width;
+          egoBodyTintCanvas.height = height;
+        }
+        var rgb = paintRgb(paint);
+        var key = width + 'x' + height + ':' + rgb.join(',');
+        if (egoBodyTintKey === key) return egoBodyTintCanvas;
+
+        egoBodyTintContext.clearRect(0, 0, width, height);
+        egoBodyTintContext.globalAlpha = 1;
+        egoBodyTintContext.globalCompositeOperation = 'source-over';
+        egoBodyTintContext.drawImage(image, 0, 0, width, height);
+        // Color Overlay: 100% opacity, Multiply blend, clipped to the body
+        // PNG's alpha so windows and transparent pixels are not paint-tinted.
+        egoBodyTintContext.globalCompositeOperation = 'multiply';
+        egoBodyTintContext.fillStyle = 'rgb(' + rgb.join(',') + ')';
+        egoBodyTintContext.fillRect(0, 0, width, height);
+        egoBodyTintContext.globalCompositeOperation = 'destination-in';
+        egoBodyTintContext.drawImage(image, 0, 0, width, height);
+        egoBodyTintContext.globalCompositeOperation = 'source-over';
+        egoBodyTintContext.globalAlpha = 1;
+        egoBodyTintKey = key;
+        return egoBodyTintCanvas;
+      }
+      function isElectricsActive(value) {
+        if (value === true) return true;
+        if (typeof value === 'string') {
+          var normalized = value.trim().toLowerCase();
+          if (normalized === 'true' || normalized === 'on'
+            || normalized === 'low' || normalized === 'high') return true;
+          value = normalized;
+        }
+        var numeric = Number(value);
+        return isFinite(numeric) && numeric > 0;
+      }
+      function drawEgoVehicle(length, width, paint, lightsOn) {
+        var base = vehicleImages.base;
+        if (!imageReady(base)) return;
+        var L = clamp(Number(length) || 4.5, 2.3, 12);
+        var B = clamp(Number(width) || 1.9, 1.1, 3.2);
+        var anchor = point(0, -L * 0.5, 0);
+        if (!anchor) return;
+        var sourceWidth = base.naturalWidth || base.width;
+        var sourceHeight = base.naturalHeight || base.height;
+        var drawWidth = clamp(B * anchor.s * 1.1, 28, W * 0.48);
+        var drawHeight = drawWidth * sourceHeight / sourceWidth;
+        var drawX = anchor.x - drawWidth * 0.5;
+        var drawY = anchor.y - drawHeight;
+
+        ctx.save();
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = 'source-over';
+        // The headlight beam sits under the car silhouette; it should illuminate
+        // the road without painting over the white vehicle base.
+        if (lightsOn && imageReady(vehicleImages.frontLights)) {
+          ctx.drawImage(vehicleImages.frontLights, drawX, drawY, drawWidth, drawHeight);
+        }
+        // Supplied transparent sedan replaces the old geometric ego drawing.
+        ctx.drawImage(base, drawX, drawY, drawWidth, drawHeight);
+        if (lightsOn && imageReady(vehicleImages.rearLights)) {
+          ctx.drawImage(vehicleImages.rearLights, drawX, drawY, drawWidth, drawHeight);
+        }
+        var tintedBody = getTintedEgoBody(paint);
+        if (tintedBody) ctx.drawImage(tintedBody, drawX, drawY, drawWidth, drawHeight);
+        ctx.restore();
+      }
+      function drawNativeTrafficVehicle(x, y, ang, length, width, height, groundZ) {
+        // Do not replace unavailable native meshes with geometric vehicle
+        // placeholders. Traffic meshes are shown only when the filtered
+        // vehicle-only RenderView is active.
+        if (state.vision_vehicle_layer_active !== true) return;
         var L = clamp(Number(length) || 4.5, 2.3, 12);
         var B = clamp(Number(width) || 1.9, 1.1, 3.2);
         var Z = clamp(Number(height) || 1.55, 1.15, 3.2);
-        var fy = Math.cos(ang), fx = Math.sin(ang), rx = Math.cos(ang), ry = -Math.sin(ang);
+        var fx = Math.sin(ang), fy = Math.cos(ang);
+        var rx = Math.cos(ang), ry = -Math.sin(ang);
         groundZ = valid(groundZ) ? groundZ : 0;
         function p(f, r, z) {
           return point(x + f * fx + r * rx, y + f * fy + r * ry, groundZ + (z || 0));
         }
-        var c = point(x, y, groundZ);
-        if (!c || c.x < -120 || c.x > W + 120 || c.y < -100 || c.y > H + 130) return;
+        var center = point(x, y, groundZ);
+        if (!center || center.x < -120 || center.x > W + 120
+          || center.y < -100 || center.y > H + 130) return;
 
         var half = B * 0.5, bodyH = Math.min(0.78, Z * 0.54);
         var rear = -L * 0.5, front = L * 0.5;
-        // A tapered 10-point footprint, not a box: round hood, shoulders,
-        // rear quarter and bumper follow a compact production-car silhouette.
-        var shape = [
+        var footprint = [
           [front * 0.96, 0], [front * 0.78, half * 0.66], [front * 0.46, half],
           [rear * 0.48, half], [rear * 0.88, half * 0.70], [rear, 0],
           [rear * 0.88, -half * 0.70], [rear * 0.48, -half],
           [front * 0.46, -half], [front * 0.78, -half * 0.66]
         ];
         var ground = [], body = [];
-        for (var si = 0; si < shape.length; si++) {
-          ground.push(p(shape[si][0], shape[si][1], 0.06));
-          body.push(p(shape[si][0], shape[si][1], bodyH));
+        for (var i = 0; i < footprint.length; i++) {
+          ground.push(p(footprint[i][0], footprint[i][1], 0.06));
+          body.push(p(footprint[i][0], footprint[i][1], bodyH));
         }
         if (!ground[0] || !ground[5] || !body[0] || !body[5]) return;
 
-        if (state.vision_vehicle_layer_active === true) {
-          var maskCabRear = -L * 0.29, maskCabFront = L * 0.22;
-          var maskRoofRear = -L * 0.19, maskRoofFront = L * 0.13;
-          var maskRoofH = Math.min(Z * 0.94, bodyH + 0.92);
-          var maskCabHalf = B * 0.405, maskRoofHalf = B * 0.34;
-          var maskPoints = ground.concat(body);
-          maskPoints.push(
-            p(maskCabFront, -maskCabHalf, bodyH), p(maskCabFront, maskCabHalf, bodyH),
-            p(maskCabRear, -maskCabHalf, bodyH), p(maskCabRear, maskCabHalf, bodyH),
-            p(maskRoofFront, -maskRoofHalf, maskRoofH), p(maskRoofFront, maskRoofHalf, maskRoofH),
-            p(maskRoofRear, -maskRoofHalf, maskRoofH), p(maskRoofRear, maskRoofHalf, maskRoofH)
-          );
-          for (var axleMask = -1; axleMask <= 1; axleMask += 2) {
-            for (var sideMask = -1; sideMask <= 1; sideMask += 2) {
-              maskPoints.push(p(axleMask * L * 0.30, sideMask * (half + 0.08), 0.28));
-            }
-          }
-          if (punchVehicleCutout(maskPoints, c.s) && highlight) {
-            ctx.strokeStyle = 'rgba(75,143,228,0.48)'; ctx.lineWidth = 1.1;
-            ctx.beginPath();
-            for (var maskOutline = 0; maskOutline < ground.length; maskOutline++) {
-              if (maskOutline === 0) ctx.moveTo(ground[maskOutline].x, ground[maskOutline].y);
-              else ctx.lineTo(ground[maskOutline].x, ground[maskOutline].y);
-            }
-            ctx.closePath(); ctx.stroke();
-          }
-          return;
-        }
-
-        var shadow = [p(front * 0.84, -half - 0.15, 0), p(front * 0.84, half + 0.15, 0),
-          p(rear * 0.84, half + 0.15, 0), p(rear * 0.84, -half - 0.15, 0)];
-        polygon(shadow, 'rgba(0,0,0,0.48)');
-        // Keep the tire footprint subtle and yaw-aware. Large screen-aligned
-        // ellipses made the near (usually rear) wheels stick out like blobs
-        // when the perspective compressed the car into a small HUD sprite.
-        var sideView = Math.abs(Math.sin(ang));
-        ctx.fillStyle = 'rgba(10,12,14,0.86)';
+        var maskCabRear = -L * 0.29, maskCabFront = L * 0.22;
+        var maskRoofRear = -L * 0.19, maskRoofFront = L * 0.13;
+        var maskRoofH = Math.min(Z * 0.94, bodyH + 0.92);
+        var maskCabHalf = B * 0.405, maskRoofHalf = B * 0.34;
+        var maskPoints = ground.concat(body);
+        maskPoints.push(
+          p(maskCabFront, -maskCabHalf, bodyH), p(maskCabFront, maskCabHalf, bodyH),
+          p(maskCabRear, -maskCabHalf, bodyH), p(maskCabRear, maskCabHalf, bodyH),
+          p(maskRoofFront, -maskRoofHalf, maskRoofH), p(maskRoofFront, maskRoofHalf, maskRoofH),
+          p(maskRoofRear, -maskRoofHalf, maskRoofH), p(maskRoofRear, maskRoofHalf, maskRoofH)
+        );
         for (var axle = -1; axle <= 1; axle += 2) {
           for (var side = -1; side <= 1; side += 2) {
-            var wheel = p(axle * L * 0.30, side * (half + 0.025), 0.24);
-            if (!wheel) continue;
-            ctx.beginPath();
-            ctx.ellipse(wheel.x, wheel.y,
-              Math.max(0.7, wheel.s * (0.055 + sideView * 0.09)),
-              Math.max(1, wheel.s * 0.17), 0, 0, Math.PI * 2);
-            ctx.fill();
+            maskPoints.push(p(axle * L * 0.30, side * (half + 0.08), 0.28));
           }
         }
-
-        // Body sidewalls, then the rounded beltline skin.
-        var sideL = [ground[7], ground[8], ground[9], ground[0], body[0], body[9], body[8], body[7]];
-        var sideR = [ground[1], ground[2], ground[3], ground[4], body[4], body[3], body[2], body[1]];
-        polygon(sideL, rgbaColor(paint, 0.62));
-        polygon(sideR, rgbaColor(paint, 0.72));
-        var bodyGrad = ctx.createLinearGradient(0, body[0].y, 0, ground[5].y);
-        bodyGrad.addColorStop(0, rgbaColor(paint, 0.98));
-        bodyGrad.addColorStop(1, rgbaColor(paint, 0.73));
-        rounded(body, bodyGrad);
-
-        var cabRear = -L * 0.29, cabFront = L * 0.22;
-        var roofRear = -L * 0.19, roofFront = L * 0.13;
-        var roofH = Math.min(Z * 0.94, bodyH + 0.92);
-        var cbL = B * 0.405, rtL = B * 0.34;
-        var cbFL = p(cabFront, -cbL, bodyH), cbFR = p(cabFront, cbL, bodyH);
-        var cbRL = p(cabRear, -cbL, bodyH), cbRR = p(cabRear, cbL, bodyH);
-        var rtFL = p(roofFront, -rtL, roofH), rtFR = p(roofFront, rtL, roofH);
-        var rtRL = p(roofRear, -rtL, roofH), rtRR = p(roofRear, rtL, roofH);
-        // Windscreens attach at exactly the same z as the body top. They do
-        // not float above it as in the old screen-space shifted rectangle.
-        polygon([cbFL, cbFR, rtFR, rtFL], '#22292e');
-        polygon([cbFL, cbRL, rtRL, rtFL], '#161b1f');
-        polygon([cbFR, cbRR, rtRR, rtFR], '#1b2227');
-        var rearGlass = ctx.createLinearGradient(cbRL.x, cbRL.y, rtRL.x, rtRL.y);
-        rearGlass.addColorStop(0, '#070a0c'); rearGlass.addColorStop(1, '#282d33');
-        polygon([cbRL, cbRR, rtRR, rtRL], rearGlass);
-        rounded([rtFL, rtFR, rtRR, rtRL], rgbaColor(paint, 0.94));
-        // Inset panoramic glass, with paint-coloured roof rails and a faint
-        // highlight on the rear window (not a raised opaque rectangle).
-        var riFL = blend(rtFL, rtFR, 0.13), riFR = blend(rtFR, rtFL, 0.13);
-        var riRL = blend(rtRL, rtRR, 0.13), riRR = blend(rtRR, rtRL, 0.13);
-        var glass = ctx.createLinearGradient(riFL.x, riFL.y, riRL.x, riRL.y);
-        glass.addColorStop(0, '#272f37'); glass.addColorStop(0.55, '#101519');
-        glass.addColorStop(1, '#080b0d');
-        rounded([riFL, riFR, riRR, riRL], glass);
-
-        // The camera-facing end must be painted after the cabin so the rear
-        // bumper/lights sit in FRONT of the window, not behind a roof tile.
-        var facingRear = Math.cos(ang) > 0.2;
-        var endIndices = facingRear ? [4, 5, 6] : [9, 0, 1];
-        var endBottom = [ground[endIndices[0]], ground[endIndices[1]], ground[endIndices[2]]];
-        var endTop = [body[endIndices[0]], body[endIndices[1]], body[endIndices[2]]];
-        var faceGrad = ctx.createLinearGradient(0, endTop[1].y, 0, endBottom[1].y);
-        faceGrad.addColorStop(0, rgbaColor(paint, 0.98));
-        faceGrad.addColorStop(1, rgbaColor(paint, 0.45));
-        rounded(endBottom.concat(endTop.reverse()), faceGrad);
-        var brake = !!(lights && lights.brake), on = !!(lights && lights.on);
-        var tailOn = !!(lights && (lights.tail != null ? lights.tail : lights.on));
-        var lowBeam = !!(lights && lights.lowBeam);
-        var highBeam = !!(lights && lights.highBeam);
-        var headlightsOn = !!(lights && (lights.headlights || lowBeam || highBeam || lights.on));
-        var reverse = !!(lights && lights.reverse);
-        if (facingRear || showBothEnds) {
-          for (var side2 = -1; side2 <= 1; side2 += 2) {
-            var la = p(rear + 0.04, side2 * half * 0.84, bodyH * 0.78);
-            var lb = p(rear + 0.04, side2 * half * 0.39, bodyH * 0.78);
-            if (!la || !lb) continue;
-            ctx.strokeStyle = brake ? '#ff4337' : (tailOn ? '#b62a25' : '#5d2221');
-            ctx.lineWidth = clamp(c.s * (brake ? 0.070 : 0.047), 1, 3.6);
-            ctx.shadowBlur = brake ? 8 : (tailOn ? 3 : 0);
-            ctx.shadowColor = '#f5352d';
-            ctx.beginPath(); ctx.moveTo(la.x, la.y); ctx.lineTo(lb.x, lb.y); ctx.stroke();
-          }
-          ctx.shadowBlur = 0;
-          if (reverse) {
-            for (var revSide = -1; revSide <= 1; revSide += 2) {
-              var rev = p(rear + 0.03, revSide * half * 0.22, bodyH * 0.58);
-              if (!rev) continue;
-              ctx.fillStyle = '#fff1cf'; ctx.shadowColor = '#fff1cf'; ctx.shadowBlur = 3;
-              ctx.beginPath(); ctx.arc(rev.x, rev.y, clamp(c.s * 0.028, 0.8, 1.8), 0, Math.PI * 2); ctx.fill();
-            }
-            ctx.shadowBlur = 0;
-          }
-          var plate = p(rear + 0.03, 0, bodyH * 0.34);
-          ctx.fillStyle = '#aab0af';
-          ctx.fillRect(plate.x - c.s * 0.13, plate.y - c.s * 0.04,
-            c.s * 0.26, c.s * 0.08);
-        }
-        if ((Math.cos(ang) < -0.2 || showBothEnds) && headlightsOn) {
-          var headColor = highBeam ? '#fff2c2' : '#e3e4d7';
-          for (var head = -1; head <= 1; head += 2) {
-            var hp = p(front - 0.04, head * half * 0.72, bodyH * 0.78);
-            if (!hp) continue;
-            ctx.fillStyle = headColor;
-            ctx.shadowColor = highBeam ? '#fff0b4' : '#ececde';
-            ctx.shadowBlur = highBeam ? 9 : (lowBeam || on ? 6 : 4);
-            ctx.beginPath(); ctx.arc(hp.x, hp.y, clamp(c.s * 0.065, 1, 3), 0, Math.PI * 2); ctx.fill();
-          }
-          ctx.shadowBlur = 0;
-        }
-        if (highlight) {
-          ctx.strokeStyle = 'rgba(75,143,228,0.48)'; ctx.lineWidth = 1.1;
-          ctx.beginPath();
-          for (var oi = 0; oi < ground.length; oi++) {
-            if (oi === 0) ctx.moveTo(ground[oi].x, ground[oi].y);
-            else ctx.lineTo(ground[oi].x, ground[oi].y);
-          }
-          ctx.closePath(); ctx.stroke();
-        }
+        punchVehicleCutout(maskPoints, center.s);
       }
 
       function trafficLightState(light) {
@@ -964,23 +917,13 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
           var v = carList[vi];
           var vehicleGroundZ = valid(v.z)
             ? v.z - (Number(v.car.hei) || 1.5) * 0.5 - (pose.gz || 0) : 0;
-          drawVehicle(v.x, v.y, v.angle, v.car.len, v.car.wid,
-            v.car.hei, v.car.color, {on: v.car.lights, brake: v.car.brake,
-              reverse: v.car.reverse}, false, vehicleGroundZ, false);
+          drawNativeTrafficVehicle(v.x, v.y, v.angle, v.car.len, v.car.wid,
+            v.car.hei, vehicleGroundZ);
         }
-        var egoLightState = Number(state.ego_lights) || 0;
-        var egoLowBeam = Number(state.ego_lowbeam) > 0 || egoLightState === 1;
-        var egoHighBeam = Number(state.ego_highbeam) > 0 || egoLightState === 2;
-        drawVehicle(0, 0, 0, state.ego_len, state.ego_wid, state.ego_hei,
-          state.ego_color, {
-            on: egoLowBeam || egoHighBeam,
-            tail: egoLightState > 0,
-            lowBeam: egoLowBeam,
-            highBeam: egoHighBeam,
-            headlights: egoLowBeam || egoHighBeam,
-            brake: Number(state.ego_brakelights) > 0 || Number(state.ego_brake) > 0.05,
-            reverse: state.ego_reverse === true || Number(state.ego_reverse) > 0 || state.reverse_gear === true
-          }, false, 0, true);
+        // This explicit flag comes from the canonical lights_state mode;
+        // stale low/high-beam or brake-light values must not latch the layer.
+        var egoRearLightsOn = isElectricsActive(state.ego_lights_on);
+        drawEgoVehicle(state.ego_len, state.ego_wid, state.ego_color, egoRearLightsOn);
         drawSpeedLimitSign();
         drawAutopilotSignalStatus();
         ctx.restore();
@@ -1075,8 +1018,8 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         canvas.title = 'ADAS+ Autopilot Vision: ' + (roadData.count || 0) +
           ' nearby roads / ' + (roadData.total || data.autopilot_roads_total || 0) + ' map links' +
           (valid(data.speed) ? ' / ' + Math.round(data.speed) + ' km/h' : '') +
-          (data.vision_vehicle_layer_active === true ? ' / native vehicle mesh'
-            : data.vision_vehicle_layer_reason ? ' / polygon fallback: ' + data.vision_vehicle_layer_reason : '') +
+          (data.vision_vehicle_layer_active === true ? ' / native traffic vehicle meshes'
+            : data.vision_vehicle_layer_reason ? ' / native traffic rendering unavailable: ' + data.vision_vehicle_layer_reason : '') +
           (roadData.error || data.autopilot_roads_error
             ? ' (' + (roadData.error || data.autopilot_roads_error) + ')' : '');
         return true;

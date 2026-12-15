@@ -1789,6 +1789,63 @@ M.getADASStatus = function()
   local veh_props = veh and extra_utils.getVehicleProperties(veh) or nil
   local speed = veh_props and veh_props.speed or 0
   local speed_kmh = speed * 3.6
+  local fallback_electrics = type(electrics_values_angelo234) == 'table'
+    and electrics_values_angelo234 or nil
+  if type(electrics_values_angelo234) == 'string' and type(jsonDecode) == 'function' then
+    local ok, values = pcall(jsonDecode, electrics_values_angelo234)
+    if ok and type(values) == 'table' then fallback_electrics = values end
+  end
+  local live_electrics = nil
+  if veh and veh.getElectrics then
+    local ok, values = pcall(function() return veh:getElectrics() end)
+    if ok and type(values) == 'table' then live_electrics = values end
+  end
+  local function egoElectricsValue(name)
+    if live_electrics and live_electrics[name] ~= nil then return live_electrics[name] end
+    if fallback_electrics then return fallback_electrics[name] end
+    return nil
+  end
+  local function electricsNumber(value)
+    if value == true then return 1 end
+    if value == false or value == nil then return 0 end
+    local number = tonumber(value)
+    if number ~= nil then return number end
+    if type(value) == 'string' then
+      local mode = value:lower()
+      if mode == 'high' then return 2 end
+      if mode == 'low' or mode == 'on' or mode == 'true' then return 1 end
+    end
+    return 0
+  end
+  local function lightsStateFrom(source)
+    if type(source) ~= 'table' then return nil end
+    local value = source.lights_state
+    if value == nil then value = source.lights end
+    if value ~= nil then return electricsNumber(value) end
+    if electricsNumber(source.highbeam) > 0 then return 2 end
+    if electricsNumber(source.lowbeam) > 0 or electricsNumber(source.lowhighbeam) > 0 then return 1 end
+    return nil
+  end
+  local snapshotState = lightsStateFrom(fallback_electrics)
+  local liveState = lightsStateFrom(live_electrics)
+  local snapshotReceivedAt = rawget(_G, 'electrics_values_received_at_angelo234')
+  local snapshotAge = type(snapshotReceivedAt) == 'number'
+    and (os.clock() - snapshotReceivedAt) or math.huge
+  local snapshotIsFresh = snapshotAge >= 0 and snapshotAge <= 0.5
+  -- Vehicle Lua's electrics.values.lights_state is the canonical switch
+  -- state (0=off, 1=low, 2=high). Prefer its fresh snapshot; use the GE API
+  -- only if that snapshot is stale or does not contain a light mode.
+  local ego_lights_state
+  if snapshotIsFresh and snapshotState ~= nil then
+    ego_lights_state = snapshotState
+  elseif liveState ~= nil then
+    ego_lights_state = liveState
+  else
+    ego_lights_state = snapshotState or 0
+  end
+  local ego_lowbeam = ego_lights_state == 1 and 1 or 0
+  local ego_highbeam = ego_lights_state == 2 and 1 or 0
+  local ego_lights_on = ego_lights_state > 0
 
   local status = {
     speed = speed_kmh,
@@ -1826,18 +1883,12 @@ M.getADASStatus = function()
       and M._autopilotVisionVehicleLayer.getStatusReason
       and M._autopilotVisionVehicleLayer.getStatusReason() or nil,
     ego_color = M._vehicleColor and veh and M._vehicleColor(veh) or nil,
-    ego_lights = (type(electrics_values_angelo234) == 'table' and electrics_values_angelo234.lights_state) or 0,
-    ego_lowbeam = (type(electrics_values_angelo234) == 'table'
-      and tonumber(electrics_values_angelo234.lowbeam))
-      or ((type(electrics_values_angelo234) == 'table'
-        and tonumber(electrics_values_angelo234.lights_state) == 1) and 1 or 0),
-    ego_highbeam = (type(electrics_values_angelo234) == 'table'
-      and tonumber(electrics_values_angelo234.highbeam))
-      or ((type(electrics_values_angelo234) == 'table'
-        and tonumber(electrics_values_angelo234.lights_state) == 2) and 1 or 0),
-    ego_brake = (type(electrics_values_angelo234) == 'table' and tonumber(electrics_values_angelo234.brake)) or 0,
-    ego_brakelights = (type(electrics_values_angelo234) == 'table'
-      and tonumber(electrics_values_angelo234.brakelights)) or 0,
+    ego_lights = ego_lights_state,
+    ego_lights_on = ego_lights_on,
+    ego_lowbeam = ego_lowbeam,
+    ego_highbeam = ego_highbeam,
+    ego_brake = electricsNumber(egoElectricsValue('brake')),
+    ego_brakelights = electricsNumber(egoElectricsValue('brakelights')),
     ego_reverse = (type(electrics_values_angelo234) == 'table'
       and (electrics_values_angelo234.reverse == true
         or tonumber(electrics_values_angelo234.reverse) == 1)) or false,
@@ -2329,6 +2380,7 @@ timers.ve_fetch_command = [==[
     b407_gimbal_right_z = _ev.b407_gimbal_right_z,
     b407_gimbal_up_x = _ev.b407_gimbal_up_x, b407_gimbal_up_y = _ev.b407_gimbal_up_y,
     b407_gimbal_up_z = _ev.b407_gimbal_up_z}) .. "')"
+  _p[#_p + 1] = 'electrics_values_received_at_angelo234 = os.clock()'
   -- NOTE: values are computed HERE in vehicle Lua and sent as literals;
   -- sending the expression text would execute it in GE (no 'electrics').
   _p[#_p + 1] = 'reverse_angelo234 = ' .. (((_ev.gearIndex or 0) < 0) and 1 or 0)
@@ -3095,10 +3147,18 @@ local function onUpdate(dt)
     return
   end
 
+  -- The native vehicle-only RenderView needs only GE vehicle pose data. Keep
+  -- it alive independently of the unrelated Vehicle-Lua electrics handshake,
+  -- otherwise the Canvas falls back to its synthetic polygon car while that
+  -- handshake is pending.
+  local veh_props = extra_utils.getVehicleProperties(my_veh)
+  if M._autopilotVisionVehicleLayer then
+    M._autopilotVisionVehicleLayer.update(dt, my_veh, veh_props)
+  end
+
   local ready = getAllVehiclesPropertiesFromVELua(my_veh, dt)
   --If Vehicle Lua data is nil then return
   if not ready then
-    if M._autopilotVisionVehicleLayer then M._autopilotVisionVehicleLayer.update(dt, my_veh, nil) end
     return
   end
 
@@ -3109,10 +3169,6 @@ local function onUpdate(dt)
     coroutine.resume(front_lidar_thread, dt, my_veh)
   end
 
-  local veh_props = extra_utils.getVehicleProperties(my_veh)
-  if M._autopilotVisionVehicleLayer then
-    M._autopilotVisionVehicleLayer.update(dt, my_veh, veh_props)
-  end
   if not be:getEnabled() or not system_params then return end
   -- Default-on must not depend on init() timing (extension load can run
   -- before the player vehicle and its parts exist): enable lazily until
