@@ -1,0 +1,9 @@
+{
+  "Config Type": "Factory",
+  "Configuration": "Bell 407 Survey w/ ADAS+ Airborne LiDAR (gimbal)",
+  "Description": "Bell 407 surveying configuration: surveying autopilot, stabilized lidar gimbal under the nose, and the ADAS+ airborne survey lidar. Requires the Bell407 mod (BeamNG_tweakUI) with bell_lidar_gimbal installed.",
+  "Fuel Type": "Gasoline",
+  "Propulsion": "Turboshaft Engine",
+  "Top Speed": 72.2222,
+  "Weight": 1565
+}

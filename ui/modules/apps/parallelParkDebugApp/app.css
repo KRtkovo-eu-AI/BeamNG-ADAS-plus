@@ -1,0 +1,37 @@
+.park-debug {
+  position: relative;
+  background: #0d1013;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  container-type: size;
+  color: #e8edf2;
+  font-family: 'Roboto', Arial, sans-serif;
+  font-size: clamp(10px, 3cqw, 12px);
+  line-height: 1.35;
+  padding: 6px;
+  box-sizing: border-box;
+}
+
+.park-debug canvas {
+  display: block;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+
+.park-readouts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 2px 10px;
+  padding-top: 4px;
+}
+
+.park-state {
+  grid-column: 1 / -1;
+  font-weight: 700;
+  color: #8fd0ff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

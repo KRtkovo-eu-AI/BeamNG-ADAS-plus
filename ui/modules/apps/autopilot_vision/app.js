@@ -1,590 +1,1133 @@
-angular.module('beamng.apps')
-.directive('autopilotVisionApp', [function () {
+angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
   return {
     templateUrl: '/ui/modules/apps/autopilot_vision/app.html',
     replace: true,
     restrict: 'EA',
     scope: true,
     controller: ['$scope', '$element', function ($scope, $element) {
-      var vm = this;
       var canvas = $element.find('canvas')[0];
       var ctx = canvas.getContext('2d');
+      var W = 800, H = 450;
+      // One pinhole camera for the asphalt, markings, cars and pedestrians.
+      // Tuned to the reference's low horizon, large near-car roadway and
+      // rear-above view (ego rear edge reaches the bottom of a 16:9 canvas).
+      var BACK = 34, FOCAL = 1150, CAMERA_HEIGHT = 11.4, HORIZON = 38;
+      var state = {};
+      var vehicleAssetPath = '/ui/modules/apps/autopilot_vision/assets/';
+      function loadVehicleImage(filename) {
+        var image = new Image();
+        image.src = vehicleAssetPath + filename;
+        return image;
+      }
+      var vehicleImages = {
+        base: loadVehicleImage('fsd_white_sedan_transparent.png'),
+        rearLights: loadVehicleImage('fsd_svetla_rozsvicena.png'),
+        frontLights: loadVehicleImage('fsd_svetla_rozsvicena_predni.png'),
+        body: loadVehicleImage('fsd_sedan_body.png')
+      };
+      var egoBodyTintCanvas = null, egoBodyTintContext = null, egoBodyTintKey = null;
+      var roadData = {roads: [], count: 0, total: 0, error: null};
+      var oldPose = null, newPose = null, poseReceivedAt = 0, poseInterval = 110;
+      var oldCars = {}, newCars = {};
+      var view = { width: 0, height: 0, dpr: 1 };
+      var raf = null, lastDraw = 0, disposed = false;
+      var roadTimer = null, probeTimer = null, statusTimer = null, resizeObserver = null;
+      var vehicleRectTimer = null, lastVehicleRect = '', lastVehicleRectSentAt = 0;
+      var statusPollInFlight = false, statusPollSeq = 0, statusPollTimeout = null;
+      var lastMessageAt = 0;
 
-      // State
-      vm.speed = 0;
-      vm.acc_active = false;
-      vm.acc_set_speed = 0;
-      vm.autopilot_active = false;
-      vm.lane_centering_active = false;
-      vm.speed_limit = null;
-      vm.driving_profile = 'comfort';
-      vm.following_time = 1.0;
-
-      // Rendering constants
-      var LOOKAHEAD = 60;
-      var CAR_WIDTH = 1.8;
-      var CAR_LENGTH = 4.5;
-      var REFERENCE_WIDTH = 320; // design reference width for scale
-
-      // Colors
-      var COLOR_BG = '#0a0a0f';
-      var COLOR_LANE_ACTIVE = 'rgba(60, 200, 80, 0.7)';
-      var COLOR_LANE_IDLE = 'rgba(100, 100, 100, 0.4)';
-      var COLOR_LANE_EDGE = 'rgba(180, 180, 200, 0.3)';
-      var COLOR_CAR = 'rgba(255, 255, 255, 0.2)';
-      var COLOR_VEHICLE_SAME = 'rgba(200, 50, 50, 0.6)';
-      var COLOR_VEHICLE_ONCOMING = 'rgba(50, 100, 200, 0.5)';
-      var COLOR_VEHICLE_OTHER = 'rgba(150, 100, 50, 0.4)';
-      var COLOR_SPEED_LIMIT = '#ffffff';
-      var COLOR_ACC_SET = 'rgba(60, 180, 255, 0.9)';
-      var COLOR_ROAD_SURFACE = 'rgba(35, 38, 42, 0.85)';
-      var COLOR_TERRAIN = 'rgba(25, 35, 20, 0.4)';
-      var COLOR_CURB_LINE = 'rgba(200, 200, 200, 0.25)';
-      var COLOR_OVERTAKE_PATH = 'rgba(60, 200, 80, 0.3)';
-      var COLOR_OVERTAKE_ACTIVE = 'rgba(0, 200, 255, 0.4)';
-
-      vm.autopilot_status_text = '';
-
-      function updateStatusText() {
-        if (vm.autopilot_active) {
-          vm.autopilot_status_text = 'AUTOPILOT';
-        } else if (vm.lane_centering_active) {
-          vm.autopilot_status_text = 'LANE CENTERING';
-        } else {
-          vm.autopilot_status_text = 'STANDBY';
+      function valid(n) { return typeof n === 'number' && isFinite(n); }
+      function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+      function point(x, y, z) {
+        var depth = BACK + y;
+        if (depth < 1) return null;
+        var scale = FOCAL / depth;
+        return { x: W * 0.5 + x * scale, y: HORIZON + (CAMERA_HEIGHT - (z || 0)) * scale, s: scale };
+      }
+      function local(world, pose) {
+        var dx = world.x - pose.x, dy = world.y - pose.y;
+        return { x: dx * pose.rx + dy * pose.ry, y: dx * pose.fx + dy * pose.fy };
+      }
+      function world(rel, pose) {
+        return { x: pose.x + pose.rx * rel.x + pose.fx * rel.y,
+          y: pose.y + pose.ry * rel.x + pose.fy * rel.y };
+      }
+      function normalizedPose(p) {
+        if (!p || !valid(p.x) || !valid(p.y) || !valid(p.fx) || !valid(p.fy)) return null;
+        var len = Math.sqrt(p.fx * p.fx + p.fy * p.fy) || 1;
+        return { x: p.x, y: p.y, fx: p.fx / len, fy: p.fy / len,
+          z: valid(p.z) ? p.z : 0, gz: valid(p.gz) ? p.gz : 0,
+          rx: p.fy / len, ry: -p.fx / len };
+      }
+      function displayPose(now) {
+        if (!newPose) return { x: 0, y: 0, z: 0, gz: 0, fx: 0, fy: 1, rx: 1, ry: 0, alpha: 1 };
+        if (!oldPose) {
+          return { x: newPose.x, y: newPose.y, z: newPose.z, gz: newPose.gz,
+            fx: newPose.fx, fy: newPose.fy,
+            rx: newPose.rx, ry: newPose.ry, alpha: 1 };
         }
+        // One-sample interpolation delay removes 10 Hz jumps without ever
+        // caching map links in a stale ego-relative coordinate frame.
+        var t = clamp((now - poseReceivedAt) / poseInterval, 0, 1);
+        var fx = oldPose.fx + (newPose.fx - oldPose.fx) * t;
+        var fy = oldPose.fy + (newPose.fy - oldPose.fy) * t;
+        var norm = Math.sqrt(fx * fx + fy * fy) || 1;
+        fx /= norm; fy /= norm;
+        return { x: oldPose.x + (newPose.x - oldPose.x) * t,
+          y: oldPose.y + (newPose.y - oldPose.y) * t,
+          z: oldPose.z + (newPose.z - oldPose.z) * t,
+          gz: oldPose.gz + (newPose.gz - oldPose.gz) * t,
+          fx: fx, fy: fy, rx: fy, ry: -fx, alpha: t };
       }
-
-      // Perspective mapping — scale factors adapt to canvas width so the road
-      // fills a consistent proportion of the view regardless of panel size.
-      function worldToScreen(wx, wy, w, h, pxScale) {
-        var s = (typeof pxScale === 'number' && isFinite(pxScale)) ? pxScale : 1;
-        var vanishingY = h * 0.30;
-        var bottomY = h * 0.92;
-        var scaleBottom = 5.5 * s;
-        var scaleTop = 0.8 * s;
-        var t = wy / LOOKAHEAD;
-        t = Math.max(0, Math.min(1, t));
-        var y = bottomY - (bottomY - vanishingY) * t;
-        var scale = scaleBottom + (scaleTop - scaleBottom) * t;
-        var x = w / 2 + wx * scale;
-        return { x: x, y: y };
-      }
-
-      // Draw a lane line by converting world coords to screen
-      function drawLaneLine(xWorld, yStart, yEnd, color, lineWidth, dashed, w, h, pxScale) {
-        var p1 = worldToScreen(xWorld, yStart, w, h, pxScale);
-        var p2 = worldToScreen(xWorld, yEnd, w, h, pxScale);
-        ctx.strokeStyle = color;
-        ctx.lineWidth = lineWidth || 2.5;
-        ctx.setLineDash(dashed ? [5, 8] : []);
+      function polygon(pts, fill) {
+        if (!pts || pts.length < 3) return;
+        ctx.fillStyle = fill;
         ctx.beginPath();
-        ctx.moveTo(p1.x, p1.y);
-        ctx.lineTo(p2.x, p2.y);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (var i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.closePath(); ctx.fill();
+      }
+      function gradient(stops) {
+        var g = ctx.createLinearGradient(0, 0, 0, H);
+        for (var i = 0; i < stops.length; i++) g.addColorStop(stops[i][0], stops[i][1]);
+        return g;
       }
 
-      // Draw road surface with terrain shoulders
-      function drawRoadSurface(leftEdge, rightEdge, w, h, pxScale) {
-        var bl = worldToScreen(leftEdge, 0, w, h, pxScale);
-        var br = worldToScreen(rightEdge, 0, w, h, pxScale);
-        var tl = worldToScreen(leftEdge, LOOKAHEAD, w, h, pxScale);
-        var tr = worldToScreen(rightEdge, LOOKAHEAD, w, h, pxScale);
-
-        ctx.fillStyle = COLOR_ROAD_SURFACE;
-        ctx.beginPath();
-        ctx.moveTo(bl.x, bl.y);
-        ctx.lineTo(br.x, br.y);
-        ctx.lineTo(tr.x, tr.y);
-        ctx.lineTo(tl.x, tl.y);
-        ctx.closePath();
-        ctx.fill();
-
-        // Terrain shoulders
-        var shoulder = 3.0;
-        ctx.fillStyle = COLOR_TERRAIN;
-        var tbl = worldToScreen(leftEdge - shoulder, 0, w, h, pxScale);
-        var ttl = worldToScreen(leftEdge - shoulder, LOOKAHEAD, w, h, pxScale);
-        ctx.beginPath();
-        ctx.moveTo(bl.x, bl.y);
-        ctx.lineTo(tbl.x, tbl.y);
-        ctx.lineTo(ttl.x, ttl.y);
-        ctx.lineTo(tl.x, tl.y);
-        ctx.closePath();
-        ctx.fill();
-
-        var tbr = worldToScreen(rightEdge + shoulder, 0, w, h, pxScale);
-        var ttr = worldToScreen(rightEdge + shoulder, LOOKAHEAD, w, h, pxScale);
-        ctx.beginPath();
-        ctx.moveTo(br.x, br.y);
-        ctx.lineTo(tbr.x, tbr.y);
-        ctx.lineTo(ttr.x, ttr.y);
-        ctx.lineTo(tr.x, tr.y);
-        ctx.closePath();
-        ctx.fill();
+      function clipRoad(a, b) {
+        // Clip the centreline before projection, so a link behind the camera
+        // cannot turn into an enormous quad spanning the entire screen.
+        var near = -9, far = 170;
+        var dy = b.y - a.y;
+        if (Math.abs(dy) < 1e-6) return (a.y < near || a.y > far) ? null : [a, b];
+        if (Math.max(a.y, b.y) < near || Math.min(a.y, b.y) > far) return null;
+        var first = dy > 0 ? Math.max(0, (near - a.y) / dy)
+          : Math.max(0, (far - a.y) / dy);
+        var last = dy > 0 ? Math.min(1, (far - a.y) / dy)
+          : Math.min(1, (near - a.y) / dy);
+        if (first > last) return null;
+        function at(t) { return { x: a.x + (b.x - a.x) * t,
+          y: a.y + dy * t, z: (a.z || 0) + ((b.z || 0) - (a.z || 0)) * t,
+          r: a.r + (b.r - a.r) * t }; }
+        return [at(first), at(last)];
       }
-
-      // Draw road preview waypoints (curvature indicator)
-      function drawRoadPreview(preview, w, h, pxScale) {
-        if (!preview || preview.length < 2) return;
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([3, 5]);
-        ctx.beginPath();
-        for (var i = 0; i < preview.length; i++) {
-          var p = preview[i];
-          var sp = worldToScreen(p.x, p.y, w, h, pxScale);
-          if (i === 0) ctx.moveTo(sp.x, sp.y);
-          else ctx.lineTo(sp.x, sp.y);
-        }
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
-        for (var j = 0; j < preview.length; j++) {
-          var pj = preview[j];
-          var spj = worldToScreen(pj.x, pj.y, w, h, pxScale);
-          ctx.beginPath();
-          ctx.arc(spj.x, spj.y, 2, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-
-      // Draw traffic lights
-      function drawTrafficLights(lights, w, h, pxScale) {
-        if (!lights) return;
-        for (var i = 0; i < lights.length; i++) {
-          var lt = lights[i];
-          var sp = worldToScreen(lt.x, lt.y, w, h, pxScale);
-          var radius = Math.max(4, Math.min(10, 10 - (lt.y / LOOKAHEAD) * 6));
-          var r = Math.round(lt.r * 255);
-          var g = Math.round(lt.g * 255);
-          var bval = Math.round(lt.b * 255);
-
-          // Glow
-          var gradient = ctx.createRadialGradient(sp.x, sp.y, 0, sp.x, sp.y, radius * 3);
-          gradient.addColorStop(0, 'rgba(' + r + ',' + g + ',' + bval + ', 0.3)');
-          gradient.addColorStop(1, 'rgba(' + r + ',' + g + ',' + bval + ', 0)');
-          ctx.fillStyle = gradient;
-          ctx.fillRect(sp.x - radius * 3, sp.y - radius * 3, radius * 6, radius * 6);
-
-          // Circle
-          ctx.beginPath();
-          ctx.arc(sp.x, sp.y, radius, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(' + r + ',' + g + ',' + bval + ', 0.9)';
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
-          ctx.lineWidth = 1;
-          ctx.stroke();
-
-          // Pole hint
-          ctx.strokeStyle = 'rgba(150, 150, 150, 0.3)';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(sp.x, sp.y + radius);
-          ctx.lineTo(sp.x, sp.y + radius + 15);
-          ctx.stroke();
-        }
-      }
-
-      // Draw a vehicle as car-shaped rectangle with direction
-      function drawVehicleShape(centerX, centerY, heading, speed, w, h) {
-        var size = Math.max(5, Math.min(16, 16 - (centerY / LOOKAHEAD) * 10));
-        var len = size * 1.4;
-        var wid = size * 0.7;
-
-        var vehColor;
-        if (heading > 0.7) {
-          vehColor = COLOR_VEHICLE_SAME;
-        } else if (heading < -0.7) {
-          vehColor = COLOR_VEHICLE_ONCOMING;
-        } else {
-          vehColor = COLOR_VEHICLE_OTHER;
-        }
-
-        ctx.fillStyle = vehColor;
-        ctx.fillRect(centerX - wid / 2, centerY - len / 2, wid, len);
-
-        // Windshield highlight
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.15)';
-        var wsY = heading > 0 ? centerY - len * 0.25 : centerY + len * 0.25;
-        ctx.fillRect(centerX - wid * 0.35, wsY - len * 0.1, wid * 0.7, len * 0.2);
-
-        // Speed label
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.6)';
-        ctx.font = '8px Arial, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'bottom';
-        ctx.fillText(Math.round(speed) + '', centerX, centerY - len / 2 - 2);
-      }
-
-      // Draw overtake path preview
-      function drawOvertakePath(w, h, pxScale) {
-        if (vm.overtake_state === 'idle' || !vm.overtake_state) return;
-        var dir = vm.overtake_direction || 0;
-        if (dir === 0) return;
-
-        var pathColor = (vm.overtake_state === 'changing' || vm.overtake_state === 'signaling')
-          ? COLOR_OVERTAKE_ACTIVE : COLOR_OVERTAKE_PATH;
-
-        var currentOffset = vm.lane_offset || 0;
-        var laneW = vm.lane_width || 3.75;
-        var targetOffset = currentOffset + dir * laneW;
-
-        ctx.strokeStyle = pathColor;
-        ctx.lineWidth = 3;
-        ctx.setLineDash([8, 6]);
-        ctx.beginPath();
-        for (var t = 0; t <= 1; t += 0.05) {
-          var y = t * LOOKAHEAD * 0.6 + 3;
-          var smoothT = t * t * (3 - 2 * t);
-          var x = currentOffset + (targetOffset - currentOffset) * smoothT;
-          var sp = worldToScreen(x, y, w, h, pxScale);
-          if (t === 0) ctx.moveTo(sp.x, sp.y);
-          else ctx.lineTo(sp.x, sp.y);
-        }
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        // Direction arrow
-        var midT = 0.5;
-        var midY = midT * LOOKAHEAD * 0.6 + 3;
-        var midX = currentOffset + (targetOffset - currentOffset) * midT;
-        var arrowPos = worldToScreen(midX, midY, w, h);
-        ctx.fillStyle = pathColor;
-        ctx.beginPath();
-        var arrowSize = 8;
-        ctx.moveTo(arrowPos.x + dir * arrowSize, arrowPos.y);
-        ctx.lineTo(arrowPos.x, arrowPos.y - arrowSize * 0.6);
-        ctx.lineTo(arrowPos.x, arrowPos.y + arrowSize * 0.6);
-        ctx.closePath();
-        ctx.fill();
-      }
-
-      // Main scene renderer — uses CSS pixel dimensions so that the DPR
-      // transform (set by syncCanvasSize) maps them correctly to device pixels.
-      function drawScene() {
-        var w = _cssView.width;
-        var h = _cssView.height;
-        if (w < _minCanvasSize || h < _minCanvasSize) return;
-
-        // Compute pixel scale so the road fills a consistent proportion of
-        // the view regardless of panel size.  Based on REFERENCE_WIDTH.
-        var pxScale = Math.max(0.75, Math.min(w / REFERENCE_WIDTH, 1.8));
-
-        // Clear
-        ctx.fillStyle = COLOR_BG;
-        ctx.fillRect(0, 0, w, h);
-
-        // Determine lane geometry
-        var laneW = vm.lane_width || 3.75;
-        var leftEdge = -(laneW / 2);
-        var rightEdge = laneW / 2;
-        var laneColor = (vm.lane_centering_active || vm.autopilot_active) ? COLOR_LANE_ACTIVE : COLOR_LANE_IDLE;
-
-        // Road surface + terrain shoulders
-        drawRoadSurface(leftEdge - 0.3, rightEdge + 0.3, w, h, pxScale);
-
-        // Road edge curbs
-        drawLaneLine(leftEdge - 0.3, 0, LOOKAHEAD, COLOR_CURB_LINE, 1.5, false, w, h, pxScale);
-        drawLaneLine(rightEdge + 0.3, 0, LOOKAHEAD, COLOR_CURB_LINE, 1.5, false, w, h, pxScale);
-
-        // Road preview waypoints (curvature)
-        drawRoadPreview(vm.road_preview, w, h, pxScale);
-
-        // Draw all lane lines from lane_offsets
-        var drawnOffsets = {};
-        if (vm.lane_offsets && vm.lane_offsets.length > 0) {
-          for (var li = 0; li < vm.lane_offsets.length; li++) {
-            var off = vm.lane_offsets[li];
-            if (drawnOffsets[off]) continue;
-            drawnOffsets[off] = true;
-
-            var isPlayerLane = Math.abs(off) < 0.5;
-            var isCenterLine = (li > 0 && li < vm.lane_offsets.length - 1);
-
-            var col = isPlayerLane ? laneColor : (isCenterLine ? 'rgba(200, 200, 200, 0.25)' : 'rgba(150, 150, 150, 0.3)');
-            var lw = isPlayerLane ? 2.5 : 2.0;
-            var dashed = isCenterLine || (!isPlayerLane && li > 0);
-            drawLaneLine(off, 0, LOOKAHEAD, col, lw, dashed, w, h, pxScale);
+      function samplePath(path, x, y) {
+        if (!path || path.length === 0) return null;
+        var best = null;
+        for (var i = 1; i < path.length; i++) {
+          var a = path[i - 1], b = path[i];
+          var dx = b.x - a.x, dy = b.y - a.y;
+          var lenSq = dx * dx + dy * dy;
+          var t = lenSq > 1e-8 ? clamp(((x - a.x) * dx + (y - a.y) * dy) / lenSq, 0, 1) : 0;
+          var px = a.x + dx * t, py = a.y + dy * t;
+          var ox = x - px, oy = y - py, distanceSq = ox * ox + oy * oy;
+          if (!best || distanceSq < best.distanceSq) {
+            var len = Math.sqrt(lenSq);
+            best = {x: px, y: py,
+              z: (a.z || 0) + ((b.z || 0) - (a.z || 0)) * t,
+              distance: Math.sqrt(distanceSq), distanceSq: distanceSq,
+              dx: len > 1e-6 ? dx / len : 0, dy: len > 1e-6 ? dy / len : 0};
           }
-        } else {
-          // Fallback: basic two-lane rendering
-          drawLaneLine(leftEdge, 0, LOOKAHEAD, laneColor, 2.5, false, w, h, pxScale);
-          drawLaneLine(rightEdge, 0, LOOKAHEAD, laneColor, 2.5, false, w, h, pxScale);
-          drawLaneLine(0, 5, LOOKAHEAD, 'rgba(200, 200, 200, 0.3)', 2.0, true, w, h, pxScale);
         }
-
-        // Road edge boundaries
-        if (vm.road_left_edge !== undefined && vm.road_right_edge !== undefined) {
-          drawLaneLine(vm.road_left_edge, 0, LOOKAHEAD, 'rgba(255, 200, 100, 0.2)', 2, false, w, h, pxScale);
-          drawLaneLine(vm.road_right_edge, 0, LOOKAHEAD, 'rgba(255, 200, 100, 0.2)', 2, false, w, h, pxScale);
+        if (best) return best;
+        var p = path[0], px0 = x - p.x, py0 = y - p.y;
+        return {x: p.x, y: p.y, z: p.z || 0,
+          distance: Math.sqrt(px0 * px0 + py0 * py0), dx: 0, dy: 0};
+      }
+      function roadLevelMatches(z, x, y, reference) {
+        var sample = samplePath(reference, x, y);
+        if (sample && sample.distance <= 35) {
+          return Math.abs(z - sample.z) <= 3 + Math.min(1.5, sample.distance * 0.05);
         }
+        var distance = Math.sqrt(x * x + y * y);
+        var tolerance = 3.5 + Math.min(4.5, distance * 0.025);
+        return Math.abs(z) <= tolerance;
+      }
+      function fixtureDirectionMatches(dirx, diry, x, y, pose, reference) {
+        if (!valid(dirx) || !valid(diry)) return true;
+        var sample = samplePath(reference, x, y);
+        var hx = sample && sample.distance <= 35 ? sample.dx : pose.fx;
+        var hy = sample && sample.distance <= 35 ? sample.dy : pose.fy;
+        var hl = Math.sqrt(hx * hx + hy * hy), dl = Math.sqrt(dirx * dirx + diry * diry);
+        return hl < 1e-6 || dl < 1e-6 || (hx * dirx + hy * diry) / (hl * dl) >= 0.3;
+      }
+      function prepareRoads(roads, pose, reference) {
+        var visible = [];
+        if (!roads) return visible;
+        for (var i = 0; i < roads.length; i++) {
+          var link = roads[i];
+          if (!valid(link.x1) || !valid(link.y1) || !valid(link.x2) || !valid(link.y2)) continue;
+          var a = local({x: link.x1, y: link.y1}, pose);
+          var b = local({x: link.x2, y: link.y2}, pose);
+          a.r = clamp(link.r1 || 3.5, 1.5, 18);
+          b.r = clamp(link.r2 || 3.5, 1.5, 18);
+          a.z = valid(link.z1) && valid(pose.gz) ? link.z1 - pose.gz : 0;
+          b.z = valid(link.z2) && valid(pose.gz) ? link.z2 - pose.gz : 0;
+          var midX = (a.x + b.x) * 0.5, midY = (a.y + b.y) * 0.5;
+          var midZ = (a.z + b.z) * 0.5;
+          if (!roadLevelMatches(midZ, midX, midY, reference)) continue;
+          var clip = clipRoad(a, b);
+          if (!clip) continue;
+          a = clip[0]; b = clip[1];
+          var pa = point(a.x, a.y, a.z), pb = point(b.x, b.y, b.z);
+          if (!pa || !pb) continue;
+          var maxR = Math.max(a.r * pa.s, b.r * pb.s);
+          if (Math.max(pa.x, pb.x) + maxR < -35 || Math.min(pa.x, pb.x) - maxR > W + 35) continue;
+          if (Math.min(pa.y, pb.y) - maxR > H + 30 || Math.max(pa.y, pb.y) + maxR < -35) continue;
+          var dx = b.x - a.x, dy = b.y - a.y;
+          var length = Math.sqrt(dx * dx + dy * dy);
+          if (length < 0.001) continue;
+          visible.push({a: a, b: b, nx: dy / length, ny: -dx / length,
+            depth: (a.y + b.y) * 0.5, id: link.id,
+            d1: link.d1 || 0, d2: link.d2 || 0, drive: link.drivability});
+        }
+        // Draw the map far-to-near. The spatial index deliberately returns a
+        // stable graph order, not a visibility order; without this, a side
+        // street could paint over the near edge of the road in front of it.
+        visible.sort(function(a, b) {
+          return b.depth - a.depth || (String(a.id) < String(b.id) ? -1 : 1);
+        });
+        return visible;
+      }
+      function roadShape(s, extra, fill) {
+        var ra = s.a.r + extra, rb = s.b.r + extra;
+        var p1 = point(s.a.x - s.nx * ra, s.a.y - s.ny * ra, s.a.z);
+        var p2 = point(s.a.x + s.nx * ra, s.a.y + s.ny * ra, s.a.z);
+        var p3 = point(s.b.x + s.nx * rb, s.b.y + s.ny * rb, s.b.z);
+        var p4 = point(s.b.x - s.nx * rb, s.b.y - s.ny * rb, s.b.z);
+        if (!p1 || !p2 || !p3 || !p4) return;
+        polygon([p1, p2, p3, p4], fill);
+        // Ground-plane circles connect links at a junction. Draw the border
+        // pass for EVERY road first, then the asphalt pass for EVERY road:
+        // internal borders disappear instead of forming a white graph grid.
+        var ends = [s.a, s.b];
+        for (var i = 0; i < 2; i++) {
+          var c = ends[i], pc = point(c.x, c.y, c.z);
+          var forward = point(c.x, c.y + Math.min(c.r + extra, 6), c.z);
+          if (!pc || !forward) continue;
+          var ry = Math.abs(pc.y - forward.y);
+          if (ry < 0.3) continue;
+          ctx.beginPath();
+          ctx.ellipse(pc.x, pc.y, pc.s * (c.r + extra), ry, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      function drawNetwork(prepared) {
+        var sidewalk = gradient([[0, '#191a1b'], [0.55, '#242527'], [1, '#303234']]);
+        var curb = gradient([[0, '#1d1e20'], [0.55, '#303235'], [1, '#3c3e41']]);
+        var asphalt = gradient([[0, '#151617'], [0.55, '#1e2022'], [1, '#282a2d']]);
+        for (var pass = 0; pass < 3; pass++) {
+          var extra = pass === 0 ? 1.9 : (pass === 1 ? 0.38 : 0);
+          var fill = pass === 0 ? sidewalk : (pass === 1 ? curb : asphalt);
+          for (var i = 0; i < prepared.length; i++) {
+            ctx.globalAlpha = prepared[i].drive != null && prepared[i].drive < 0.25 ? 0.68 : 1;
+            roadShape(prepared[i], extra, fill);
+          }
+        }
+        ctx.globalAlpha = 1;
+      }
+      function pathLocal(worldPoints, pose) {
+        var out = [];
+        if (!worldPoints) return out;
+        for (var i = 0; i < worldPoints.length; i++) {
+          var p = worldPoints[i];
+          if (p && valid(p.x) && valid(p.y)) {
+            var q = local(p, pose);
+            q.z = valid(p.z) ? p.z - (valid(pose.gz) ? pose.gz : 0) : 0;
+            out.push(q);
+          }
+        }
+        return out;
+      }
+      function nearestRoadPath(roads) {
+        var best = null, bestScore = Infinity;
+        for (var i = 0; i < roads.length; i++) {
+          var a = roads[i].a, b = roads[i].b;
+          var dx = b.x - a.x, dy = b.y - a.y;
+          var l2 = dx * dx + dy * dy;
+          if (l2 < 4) continue;
+          var t = clamp((-a.x * dx - a.y * dy) / l2, 0, 1);
+          var cx = a.x + dx * t, cy = a.y + dy * t;
+          var heading = Math.abs(dy) / Math.sqrt(l2);
+          var score = cx * cx + cy * cy + (1 - heading) * 80;
+          if (score < bestScore && cy > -12 && cy < 20) {
+            best = { a: a, b: b }; bestScore = score;
+          }
+        }
+        if (!best) return [];
+        var a = best.a, b = best.b;
+        if (a.y > b.y) { var tmp = a; a = b; b = tmp; }
+        var dirx = b.x - a.x, diry = b.y - a.y;
+        var len = Math.sqrt(dirx * dirx + diry * diry) || 1;
+        dirx /= len; diry /= len;
+        return [{x: a.x - dirx * 15, y: a.y - diry * 15, z: a.z || 0},
+          {x: b.x + dirx * 100, y: b.y + diry * 100, z: b.z || 0}];
+      }
+      function offsetPoint(path, i, dist) {
+        var prev = path[Math.max(0, i - 1)], next = path[Math.min(path.length - 1, i + 1)];
+        var dx = next.x - prev.x, dy = next.y - prev.y;
+        var len = Math.sqrt(dx * dx + dy * dy) || 1;
+        return {x: path[i].x + dy / len * dist,
+          y: path[i].y - dx / len * dist, z: path[i].z || 0};
+      }
+      function routeBand(path, width) {
+        if (!path || path.length < 2) return;
+        var left = [], right = [], half = clamp(width * 0.26, 0.75, 1.05);
+        var first = null;
+        for (var i = 0; i < path.length; i++) {
+          var p = path[i];
+          if (p.y < 2.1 || p.y > 120) continue;
+          var a = offsetPoint(path, i, -half), b = offsetPoint(path, i, half);
+          var pa = point(a.x, a.y, a.z + 0.02), pb = point(b.x, b.y, b.z + 0.02);
+          if (pa && pb) { left.push(pa); right.push(pb); if (!first) first = p; }
+        }
+        if (left.length < 2) return;
+        var fill = gradient([[0, 'rgba(17,60,139,0.18)'],
+          [0.52, 'rgba(15,76,165,0.55)'], [1, 'rgba(21,92,197,0.84)']]);
+        polygon(left.concat(right.reverse()), fill);
 
-        // Overtake path preview
-        drawOvertakePath(w, h, pxScale);
-
-        // Traffic lights
-        drawTrafficLights(vm.traffic_lights, w, h, pxScale);
-
-        // Nearby vehicles
-        if (vm.nearby_vehicles) {
-          for (var vi = 0; vi < vm.nearby_vehicles.length; vi++) {
-            var v = vm.nearby_vehicles[vi];
-            if (v.y > -10 && v.y < LOOKAHEAD + 5 && Math.abs(v.x) < 25) {
-              var vpos = worldToScreen(v.x, v.y, w, h, pxScale);
-              var heading = v.heading !== undefined ? v.heading : 1;
-              drawVehicleShape(vpos.x, vpos.y, heading, v.speed, w, h);
+        // Chevron paint is confined to the first ~25 m, as in the mockup.
+        var walked = 0, nextMark = 4, startIndex = 0;
+        for (var si = 0; si < path.length; si++) {
+          if (path[si].y >= 2.1) { startIndex = si; break; }
+        }
+        ctx.lineJoin = 'round';
+        for (var j = startIndex + 1; j < path.length && nextMark < 27; j++) {
+          var p0 = path[j - 1], p1 = path[j];
+          var vx = p1.x - p0.x, vy = p1.y - p0.y;
+          var length = Math.sqrt(vx * vx + vy * vy);
+          if (length < 0.01) continue;
+          while (walked + length >= nextMark && nextMark < 27) {
+            var t = (nextMark - walked) / length;
+            var x = p0.x + vx * t, y = p0.y + vy * t;
+            if (y > 3 && y < 30) {
+              var fx = vx / length, fy = vy / length, rx = fy, ry = -fx;
+              var z = (p0.z || 0) + ((p1.z || 0) - (p0.z || 0)) * t;
+              var tip = point(x + fx * 0.42, y + fy * 0.42, z + 0.04);
+              var l = point(x - fx * 0.28 - rx * half * 0.76,
+                y - fy * 0.28 - ry * half * 0.76, z + 0.04);
+              var r = point(x - fx * 0.28 + rx * half * 0.76,
+                y - fy * 0.28 + ry * half * 0.76, z + 0.04);
+              if (tip && l && r) {
+                ctx.strokeStyle = 'rgba(40,135,253,0.86)';
+                ctx.lineWidth = clamp(tip.s * 0.14, 2, 7);
+                ctx.beginPath(); ctx.moveTo(l.x, l.y);
+                ctx.lineTo(tip.x, tip.y); ctx.lineTo(r.x, r.y); ctx.stroke();
+              }
             }
+            nextMark += 2.8;
+          }
+          walked += length;
+        }
+        ctx.lineJoin = 'miter';
+      }
+      function intersectionZones(prepared, lane) {
+        var zones = [], seen = {};
+        for (var i = 0; i < prepared.length; i++) {
+          var s = prepared[i];
+          var ends = [[s.a, s.d1], [s.b, s.d2]];
+          for (var j = 0; j < 2; j++) {
+            var p = ends[j][0];
+            if (ends[j][1] < 3 || p.y < 4 || p.y > 100) continue;
+            var key = Math.round(p.x / 2) + ':' + Math.round(p.y / 2);
+            if (seen[key]) continue;
+            seen[key] = true;
+            // Only interrupt markings where this node lies on OUR lane.
+            var near = false;
+            for (var k = 1; k < lane.length; k++) {
+              var a = lane[k - 1], b = lane[k], dx = b.x - a.x, dy = b.y - a.y;
+              var l2 = dx * dx + dy * dy;
+              var t = l2 > 0 ? clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l2, 0, 1) : 0;
+              var off = Math.sqrt(Math.pow(p.x - a.x - t * dx, 2) + Math.pow(p.y - a.y - t * dy, 2));
+              if (off < Math.min(p.r + 2, 11)) { near = true; break; }
+            }
+            if (near) zones.push({y: p.y, r: clamp(p.r * 0.9, 3, 9)});
           }
         }
-
-        // Our car
-        var carBottom = worldToScreen(0, -2, w, h, pxScale);
-        var carLen = CAR_LENGTH * 0.3;
-        var carWid = CAR_WIDTH * 5.5;
-        ctx.fillStyle = COLOR_CAR;
-        ctx.fillRect(w / 2 - carWid / 2, carBottom.y - carLen, carWid, carLen);
-
-        if (vm.autopilot_active) {
-          ctx.strokeStyle = 'rgba(60, 180, 255, 0.4)';
-          ctx.lineWidth = 2;
-          ctx.strokeRect(w / 2 - carWid / 2, carBottom.y - carLen, carWid, carLen);
-        }
-
-        // ACC set speed (top center)
-        if (vm.acc_active && vm.acc_set_speed > 0) {
-          ctx.fillStyle = COLOR_ACC_SET;
-          ctx.font = 'bold 28px Arial, sans-serif';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'top';
-          ctx.fillText(Math.round(vm.acc_set_speed) + '', w / 2, 8);
-        }
-
-        // Speed limit sign
-        if (vm.speed_limit) {
-          var slPos = worldToScreen((vm.lane_width || 3.75) * 0.8, 5, w, h);
-          ctx.beginPath();
-          ctx.arc(slPos.x, slPos.y - 10, 20, 0, Math.PI * 2);
-          ctx.strokeStyle = '#ff3333';
-          ctx.lineWidth = 3;
-          ctx.stroke();
-          ctx.fillStyle = '#ffffff';
-          ctx.font = 'bold 16px Arial, sans-serif';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(vm.speed_limit, slPos.x, slPos.y - 10);
-        }
-
-        // Overtake status indicator
-        if (vm.overtake_state && vm.overtake_state !== 'idle') {
-          var stateLabels = {
-            signaling: 'LANE CHANGE',
-            changing: 'CHANGING',
-            overtaking: 'PASSING',
-            returning: 'RETURNING',
-            abort: 'ABORT'
-          };
-          var label = stateLabels[vm.overtake_state] || vm.overtake_state.toUpperCase();
-          ctx.fillStyle = COLOR_OVERTAKE_ACTIVE;
-          ctx.font = 'bold 11px Arial, sans-serif';
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'top';
-          ctx.fillText('\u25C8 ' + label, 8, h - 18);
-        }
+        return zones;
       }
-
-      // Receive data from extension
-      function onData(data) {
-        $scope.$evalAsync(function () {
-          try {
-            var status = typeof data === 'string' ? JSON.parse(data) : data;
-
-            vm.speed = status.speed || 0;
-            vm.speed_limit = status.speed_limit;
-            vm.acc_active = status.acc_active || false;
-            vm.acc_set_speed = status.acc_set_speed || 0;
-            vm.lane_centering_active = status.lane_centering_active || false;
-            vm.autopilot_active = status.autopilot_active || false;
-            vm.driving_profile = status.driving_profile || 'comfort';
-            vm.following_time = status.following_time || 1.0;
-            vm.lane_offset = status.lane_offset;
-            vm.on_road = status.on_road;
-            vm.lane_width = status.lane_width || 3.75;
-
-            vm.nearby_vehicles = status.nearby_vehicles || [];
-
-            // Enhanced visualization data
-            vm.lane_offsets = status.lane_offsets || null;
-            vm.road_left_edge = status.road_left_edge;
-            vm.road_right_edge = status.road_right_edge;
-            vm.road_preview = status.road_preview || null;
-            vm.traffic_lights = status.traffic_lights || null;
-
-            // Overtake state
-            vm.overtake_state = status.overtake_state || 'idle';
-            vm.overtake_active = status.overtake_active || false;
-            vm.overtake_direction = status.overtake_direction || 0;
-
-            updateStatusText();
-            drawScene();
-          } catch (e) {
-            // Ignore parse errors
+      function insideJunction(y, zones) {
+        for (var i = 0; i < zones.length; i++) {
+          if (Math.abs(zones[i].y - y) < zones[i].r) return true;
+        }
+        return false;
+      }
+      function stripe(path, offset, color, widthM, dashed, zones) {
+        if (!path || path.length < 2) return;
+        ctx.lineCap = 'round';
+        var travelled = 0;
+        for (var i = 1; i < path.length; i++) {
+          var a = offsetPoint(path, i - 1, offset), b = offsetPoint(path, i, offset);
+          var dx = b.x - a.x, dy = b.y - a.y;
+          var len = Math.sqrt(dx * dx + dy * dy);
+          if (len < 0.05) continue;
+          var step = dashed ? 0.7 : 2.0;
+          for (var d = 0; d < len; d += step) {
+            var t = d / len, t2 = Math.min(1, (d + step) / len);
+            var midY = a.y + dy * (t + t2) * 0.5;
+            if (midY < -8 || midY > 125 || insideJunction(midY, zones)) continue;
+            var cycle = (travelled + d) % 6.8;
+            if (dashed && cycle > 3.3) continue;
+            var z1 = (a.z || 0) + ((b.z || 0) - (a.z || 0)) * t;
+            var z2 = (a.z || 0) + ((b.z || 0) - (a.z || 0)) * t2;
+            var p1 = point(a.x + dx * t, a.y + dy * t, z1 + 0.035);
+            var p2 = point(a.x + dx * t2, a.y + dy * t2, z2 + 0.035);
+            if (!p1 || !p2) continue;
+            ctx.lineWidth = clamp((p1.s + p2.s) * 0.5 * widthM, 0.6, 4.8);
+            ctx.strokeStyle = color;
+            ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
           }
-        });
+          travelled += len;
+        }
+        ctx.lineCap = 'butt';
+      }
+      function drawLaneGuides(path, zones) {
+        // This path is the actual Lane Centering world path, already offset
+        // to the selected lane. Do not combine it with route-centred lane
+        // offsets/road edges: they may be in another coordinate frame.
+        // The map provides lane geometry, not paint color or dash patterns,
+        // so render subdued model guides and never invent yellow/white paint.
+        if (!path || path.length < 2 || !Array.isArray(state.vision_lane_world)
+          || state.vision_lane_world.length < 2) return;
+        var width = Number(state.lane_width);
+        if (!valid(width) || width < 2.4 || width > 5.5) return;
+        var guide = 'rgba(114,160,205,0.38)';
+        stripe(path, -width * 0.5, guide, 0.045, false, zones);
+        stripe(path, width * 0.5, guide, 0.045, false, zones);
       }
 
-      // Listen for messages from the engine
-      var unbind = $scope.$on('messageFromEngine', function (event, data) {
-        if (data) {
-          // Handle raw string from gui.sendSimpleMessage
-          if (typeof data === 'string') {
-            onData(data);
+      function convexHull(points) {
+        var sorted = points.filter(function (p) {
+          return p && valid(p.x) && valid(p.y);
+        }).map(function (p) { return {x: p.x, y: p.y}; });
+        sorted.sort(function (a, b) { return a.x === b.x ? a.y - b.y : a.x - b.x; });
+        if (sorted.length < 3) return sorted;
+        function cross(o, a, b) {
+          return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+        }
+        var lower = [], upper = [];
+        for (var i = 0; i < sorted.length; i++) {
+          while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], sorted[i]) <= 0) {
+            lower.pop();
           }
-          // Handle wrapped {source, data} from framework — unwrap inner data
-          else if (data.data && (data.source === 'autopilot_vision' || data.source === 'adas_config')) {
-            onData(data.data);
+          lower.push(sorted[i]);
+        }
+        for (var j = sorted.length - 1; j >= 0; j--) {
+          while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], sorted[j]) <= 0) {
+            upper.pop();
           }
-          // Handle direct object (with or without source field)
-          else if (typeof data === 'object') {
-            onData(data);
+          upper.push(sorted[j]);
+        }
+        lower.pop(); upper.pop();
+        return lower.concat(upper);
+      }
+      function punchVehicleCutout(points, scale) {
+        var hull = convexHull(points);
+        if (hull.length < 3) return false;
+        var center = {x: 0, y: 0};
+        for (var i = 0; i < hull.length; i++) {
+          center.x += hull[i].x; center.y += hull[i].y;
+        }
+        center.x /= hull.length; center.y /= hull.length;
+        var margin = clamp(scale * 0.035, 1.2, 3.4);
+        for (var j = 0; j < hull.length; j++) {
+          var dx = hull[j].x - center.x, dy = hull[j].y - center.y;
+          var length = Math.sqrt(dx * dx + dy * dy) || 1;
+          hull[j].x += dx / length * margin;
+          hull[j].y += dy / length * margin;
+        }
+        ctx.save();
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.fillStyle = 'rgba(0,0,0,1)';
+        ctx.beginPath();
+        for (var k = 0; k < hull.length; k++) {
+          if (k === 0) ctx.moveTo(hull[k].x, hull[k].y);
+          else ctx.lineTo(hull[k].x, hull[k].y);
+        }
+        ctx.closePath(); ctx.fill();
+        ctx.lineJoin = 'round'; ctx.lineWidth = margin * 2;
+        ctx.strokeStyle = 'rgba(0,0,0,1)'; ctx.stroke();
+        ctx.restore();
+        return true;
+      }
+      function imageReady(image) {
+        return !!(image && image.complete && (image.naturalWidth || image.width) > 0
+          && (image.naturalHeight || image.height) > 0);
+      }
+      function paintRgb(color) {
+        var rgb = [color && Number(color.r), color && Number(color.g), color && Number(color.b)];
+        for (var i = 0; i < rgb.length; i++) {
+          if (!valid(rgb[i])) rgb[i] = 255;
+        }
+        if (Math.max(rgb[0], rgb[1], rgb[2]) <= 1) {
+          rgb[0] *= 255; rgb[1] *= 255; rgb[2] *= 255;
+        }
+        for (var j = 0; j < rgb.length; j++) rgb[j] = Math.round(clamp(rgb[j], 0, 255));
+        return rgb;
+      }
+      function getTintedEgoBody(paint) {
+        var image = vehicleImages.body;
+        if (!imageReady(image)) return null;
+        var width = image.naturalWidth || image.width;
+        var height = image.naturalHeight || image.height;
+        if (!egoBodyTintCanvas) {
+          egoBodyTintCanvas = document.createElement('canvas');
+          egoBodyTintCanvas._adasVehicleLayer = 'tinted-body';
+          egoBodyTintContext = egoBodyTintCanvas.getContext('2d');
+        }
+        if (!egoBodyTintContext) return null;
+        if (egoBodyTintCanvas.width !== width || egoBodyTintCanvas.height !== height) {
+          egoBodyTintCanvas.width = width;
+          egoBodyTintCanvas.height = height;
+        }
+        var rgb = paintRgb(paint);
+        var key = width + 'x' + height + ':' + rgb.join(',');
+        if (egoBodyTintKey === key) return egoBodyTintCanvas;
+
+        egoBodyTintContext.clearRect(0, 0, width, height);
+        egoBodyTintContext.globalAlpha = 1;
+        egoBodyTintContext.globalCompositeOperation = 'source-over';
+        egoBodyTintContext.drawImage(image, 0, 0, width, height);
+        // Color Overlay: 100% opacity, Multiply blend, clipped to the body
+        // PNG's alpha so windows and transparent pixels are not paint-tinted.
+        egoBodyTintContext.globalCompositeOperation = 'multiply';
+        egoBodyTintContext.fillStyle = 'rgb(' + rgb.join(',') + ')';
+        egoBodyTintContext.fillRect(0, 0, width, height);
+        egoBodyTintContext.globalCompositeOperation = 'destination-in';
+        egoBodyTintContext.drawImage(image, 0, 0, width, height);
+        egoBodyTintContext.globalCompositeOperation = 'source-over';
+        egoBodyTintContext.globalAlpha = 1;
+        egoBodyTintKey = key;
+        return egoBodyTintCanvas;
+      }
+      function isElectricsActive(value) {
+        if (value === true) return true;
+        if (typeof value === 'string') {
+          var normalized = value.trim().toLowerCase();
+          if (normalized === 'true' || normalized === 'on'
+            || normalized === 'low' || normalized === 'high') return true;
+          value = normalized;
+        }
+        var numeric = Number(value);
+        return isFinite(numeric) && numeric > 0;
+      }
+      function drawEgoVehicle(length, width, paint, lightsOn) {
+        var base = vehicleImages.base;
+        if (!imageReady(base)) return;
+        var L = clamp(Number(length) || 4.5, 2.3, 12);
+        var B = clamp(Number(width) || 1.9, 1.1, 3.2);
+        var anchor = point(0, -L * 0.5, 0);
+        if (!anchor) return;
+        var sourceWidth = base.naturalWidth || base.width;
+        var sourceHeight = base.naturalHeight || base.height;
+        var drawWidth = clamp(B * anchor.s * 1.1, 28, W * 0.48);
+        var drawHeight = drawWidth * sourceHeight / sourceWidth;
+        var drawX = anchor.x - drawWidth * 0.5;
+        var drawY = anchor.y - drawHeight;
+
+        ctx.save();
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = 'source-over';
+        // The headlight beam sits under the car silhouette; it should illuminate
+        // the road without painting over the white vehicle base.
+        if (lightsOn && imageReady(vehicleImages.frontLights)) {
+          ctx.drawImage(vehicleImages.frontLights, drawX, drawY, drawWidth, drawHeight);
+        }
+        // Supplied transparent sedan replaces the old geometric ego drawing.
+        ctx.drawImage(base, drawX, drawY, drawWidth, drawHeight);
+        if (lightsOn && imageReady(vehicleImages.rearLights)) {
+          ctx.drawImage(vehicleImages.rearLights, drawX, drawY, drawWidth, drawHeight);
+        }
+        var tintedBody = getTintedEgoBody(paint);
+        if (tintedBody) ctx.drawImage(tintedBody, drawX, drawY, drawWidth, drawHeight);
+        ctx.restore();
+      }
+      function drawNativeTrafficVehicle(x, y, ang, length, width, height, groundZ) {
+        // Do not replace unavailable native meshes with geometric vehicle
+        // placeholders. Traffic meshes are shown only when the filtered
+        // vehicle-only RenderView is active.
+        if (state.vision_vehicle_layer_active !== true) return;
+        var L = clamp(Number(length) || 4.5, 2.3, 12);
+        var B = clamp(Number(width) || 1.9, 1.1, 3.2);
+        var Z = clamp(Number(height) || 1.55, 1.15, 3.2);
+        var fx = Math.sin(ang), fy = Math.cos(ang);
+        var rx = Math.cos(ang), ry = -Math.sin(ang);
+        groundZ = valid(groundZ) ? groundZ : 0;
+        function p(f, r, z) {
+          return point(x + f * fx + r * rx, y + f * fy + r * ry, groundZ + (z || 0));
+        }
+        var center = point(x, y, groundZ);
+        if (!center || center.x < -120 || center.x > W + 120
+          || center.y < -100 || center.y > H + 130) return;
+
+        var half = B * 0.5, bodyH = Math.min(0.78, Z * 0.54);
+        var rear = -L * 0.5, front = L * 0.5;
+        var footprint = [
+          [front * 0.96, 0], [front * 0.78, half * 0.66], [front * 0.46, half],
+          [rear * 0.48, half], [rear * 0.88, half * 0.70], [rear, 0],
+          [rear * 0.88, -half * 0.70], [rear * 0.48, -half],
+          [front * 0.46, -half], [front * 0.78, -half * 0.66]
+        ];
+        var ground = [], body = [];
+        for (var i = 0; i < footprint.length; i++) {
+          ground.push(p(footprint[i][0], footprint[i][1], 0.06));
+          body.push(p(footprint[i][0], footprint[i][1], bodyH));
+        }
+        if (!ground[0] || !ground[5] || !body[0] || !body[5]) return;
+
+        var maskCabRear = -L * 0.29, maskCabFront = L * 0.22;
+        var maskRoofRear = -L * 0.19, maskRoofFront = L * 0.13;
+        var maskRoofH = Math.min(Z * 0.94, bodyH + 0.92);
+        var maskCabHalf = B * 0.405, maskRoofHalf = B * 0.34;
+        var maskPoints = ground.concat(body);
+        maskPoints.push(
+          p(maskCabFront, -maskCabHalf, bodyH), p(maskCabFront, maskCabHalf, bodyH),
+          p(maskCabRear, -maskCabHalf, bodyH), p(maskCabRear, maskCabHalf, bodyH),
+          p(maskRoofFront, -maskRoofHalf, maskRoofH), p(maskRoofFront, maskRoofHalf, maskRoofH),
+          p(maskRoofRear, -maskRoofHalf, maskRoofH), p(maskRoofRear, maskRoofHalf, maskRoofH)
+        );
+        for (var axle = -1; axle <= 1; axle += 2) {
+          for (var side = -1; side <= 1; side += 2) {
+            maskPoints.push(p(axle * L * 0.30, side * (half + 0.08), 0.28));
           }
         }
-      });
-
-      // Poll for data — filter out error responses from Lua
-      function safeOnData(result) {
-        if (result && typeof result === 'string' && result.indexOf('error') >= 0) return;
-        if (result) onData(result);
+        punchVehicleCutout(maskPoints, center.s);
       }
 
-      // Polling only starts once the extension actually exposes the getter:
-      // calling a missing field from Lua spams FATAL errors several times
-      // per second.
-      var pollTimer = null;
-      var probeTimer = setInterval(function () {
-        bngApi.engineLua('(extensions.driver_assistance_angelo234 or {}).getADASStatus ~= nil', function (present) {
-          if (present === true && !pollTimer) {
-            clearInterval(probeTimer);
-            probeTimer = null;
-            pollTimer = setInterval(function () {
-              bngApi.engineLua(
-                'extensions.driver_assistance_angelo234.getADASStatus()',
-                safeOnData
-              );
-            }, 100);
-            // Initial load
-            bngApi.engineLua(
-              'extensions.driver_assistance_angelo234.getADASStatus()',
-              safeOnData
-            );
+      function trafficLightState(light) {
+        var name = String(light && light.state || '').toLowerCase();
+        if (name.indexOf('red') >= 0) return 'red';
+        if (name.indexOf('yellow') >= 0 || name.indexOf('amber') >= 0) return 'yellow';
+        if (name.indexOf('green') >= 0) return 'green';
+        if (light && valid(light.r) && valid(light.g) && valid(light.b)) {
+          if (light.r > 0.8 && light.g < 0.25) return 'red';
+          if (light.r > 0.5 && light.g > 0.35) return 'yellow';
+          if (light.g > 0.5) return 'green';
+        }
+        return 'unknown';
+      }
+      function drawTrafficLightFixture(rel, groundZ, stateName, distance) {
+        if (!rel || !valid(rel.x) || !valid(rel.y)
+          || rel.y < -8 || rel.y > 150 || Math.abs(rel.x) > 45) return;
+        groundZ = valid(groundZ) ? groundZ : 0;
+        var foot = point(rel.x, rel.y, groundZ);
+        var lower = point(rel.x, rel.y, groundZ + 2.45);
+        var upper = point(rel.x, rel.y, groundZ + 4.05);
+        if (!foot || !lower || !upper) return;
+
+        var lampR = clamp(upper.s * 0.12, 1.5, 4.8);
+        var boxW = lampR * 2.8, boxH = lampR * 6.2;
+        var boxX = upper.x - boxW * 0.5;
+        var boxY = (lower.y + upper.y) * 0.5 - boxH * 0.5;
+        ctx.strokeStyle = 'rgba(76,79,84,0.82)';
+        ctx.lineWidth = Math.max(0.8, lampR * 0.32);
+        ctx.beginPath(); ctx.moveTo(foot.x, foot.y); ctx.lineTo(foot.x, boxY + boxH); ctx.stroke();
+        ctx.fillStyle = '#10151b';
+        ctx.fillRect(boxX, boxY, boxW, boxH);
+        ctx.strokeStyle = 'rgba(150,165,180,0.82)';
+        ctx.lineWidth = Math.max(0.7, lampR * 0.22);
+        ctx.strokeRect(boxX, boxY, boxW, boxH);
+
+        var name = String(stateName || 'unknown').toLowerCase();
+        var flashing = name.indexOf('flashing') >= 0;
+        var flashOn = !flashing || (Date.now() % 1000 < 550);
+        var lamps = [
+          { key: 'red', y: 1.25, color: '255,55,48' },
+          { key: 'yellow', y: 3.1, color: '255,195,45' },
+          { key: 'green', y: 4.95, color: '55,225,105' }
+        ];
+        for (var i = 0; i < lamps.length; i++) {
+          var active = name.indexOf(lamps[i].key) >= 0 && flashOn;
+          var cx = upper.x, cy = boxY + lamps[i].y * lampR;
+          ctx.beginPath(); ctx.arc(cx, cy, lampR * 0.64, 0, Math.PI * 2);
+          if (active) {
+            ctx.fillStyle = 'rgba(' + lamps[i].color + ',0.98)';
+            ctx.shadowColor = 'rgba(' + lamps[i].color + ',0.9)';
+            ctx.shadowBlur = lampR * 1.7;
+          } else {
+            ctx.fillStyle = 'rgba(' + lamps[i].color + ',0.16)';
+            ctx.shadowBlur = 0;
           }
-        });
-      }, 1000);
-
-      // Background render loop — ensures canvas stays drawn even if data
-      // flow is interrupted (e.g. extension still initialising).
-      var _bgRenderInterval = setInterval(function () {
-        if (_cssView.width > 0 && _cssView.height > 0) {
-          drawScene();
+          ctx.fill(); ctx.shadowBlur = 0;
         }
-      }, 250);
 
-      // --- Canvas resize (matches laneCenteringAssistApp reference pattern) ---
-      // Uses canvas.clientWidth/clientHeight (CSS layout size) with
-      // devicePixelRatio scaling so the pixel buffer matches the display
-      // resolution.  This prevents "zoom out" effects on HiDPI screens.
-      // All drawing functions receive CSS-pixel dimensions; the ctx transform
-      // handles DPR scaling automatically.
-
-      var _cssView = { width: 0, height: 0 };
-      var _syncWidth = -1;
-      var _syncHeight = -1;
-      var _resizeTimer = null;
-      var _minCanvasSize = 32;
-      var _maxCanvasSize = 4096;
-
-      function syncCanvasSize() {
-        if (!canvas) return { width: 0, height: 0 };
-        var cssW = canvas.clientWidth;
-        var cssH = canvas.clientHeight;
-        if (!cssW || !cssH || cssW < _minCanvasSize || cssH < _minCanvasSize) {
-          ctx.setTransform(1, 0, 0, 1, 0, 0);
-          _cssView.width = 0;
-          _cssView.height = 0;
-          return _cssView;
+        var label = name.indexOf('red') >= 0 && name.indexOf('yellow') >= 0 ? 'RED + YELLOW'
+          : name.indexOf('red') >= 0 ? 'RED'
+          : (name.indexOf('yellow') >= 0 || name.indexOf('amber') >= 0) ? 'YELLOW'
+          : name.indexOf('green') >= 0 ? 'GREEN' : 'UNKNOWN';
+        ctx.fillStyle = label === 'RED' || label === 'RED + YELLOW' ? 'rgba(255,105,95,0.98)'
+          : label === 'GREEN' ? 'rgba(110,245,145,0.98)'
+          : label === 'YELLOW' ? 'rgba(255,215,100,0.98)' : 'rgba(220,225,232,0.9)';
+        ctx.font = 'bold ' + Math.max(7, lampR * 1.25) + 'px Arial, sans-serif';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+        ctx.fillText(label, upper.x, boxY + boxH + 2);
+        if (valid(distance) && distance >= 0) {
+          ctx.font = 'bold ' + Math.max(7, lampR * 1.05) + 'px Arial, sans-serif';
+          ctx.fillText(Math.round(distance) + ' m', upper.x, boxY + boxH + lampR * 2.0);
         }
-        var dpr = (typeof window !== 'undefined' && window.devicePixelRatio) ? window.devicePixelRatio : 1;
-        var pxW = Math.round(cssW * dpr);
-        var pxH = Math.round(cssH * dpr);
-        // Clamp to prevent insane sizes
-        pxW = Math.min(pxW, _maxCanvasSize);
-        pxH = Math.min(pxH, _maxCanvasSize);
-        if (pxW !== _syncWidth || pxH !== _syncHeight) {
-          _syncWidth = pxW;
-          _syncHeight = pxH;
-          canvas.width = pxW;
-          canvas.height = pxH;
-        }
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        _cssView.width = cssW;
-        _cssView.height = cssH;
-        return _cssView;
+        ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
       }
-
-      function resize() {
-        var view = syncCanvasSize();
-        if (view.width > 0 && view.height > 0) {
-          drawScene();
-        } else if (!_resizeTimer) {
-          _resizeTimer = setTimeout(function () {
-            _resizeTimer = null;
-            resize();
-          }, 300);
-        }
-      }
-
-      // Use ResizeObserver on the canvas element (same as reference app)
-      var _resizeDebounce = null;
-      var resizeObserver = null;
-      if (window.ResizeObserver) {
-        resizeObserver = new ResizeObserver(function () {
-          if (_resizeDebounce) clearTimeout(_resizeDebounce);
-          _resizeDebounce = setTimeout(function () {
-            _resizeDebounce = null;
-            resize();
-          }, 50);
-        });
-        resizeObserver.observe(canvas); // observe the canvas, not parent
-      }
-      window.addEventListener('resize', resize);
-
-      // Initial sizing: try a few times until canvas has layout size
-      var _initRetries = 0;
-      function initResize() {
-        var cssW = canvas.clientWidth;
-        var cssH = canvas.clientHeight;
-        if ((cssW < _minCanvasSize || cssH < _minCanvasSize) && _initRetries < 15) {
-          _initRetries++;
-          setTimeout(initResize, 200);
+      function drawRoadSign(rel, groundZ, kind, stateName, distance) {
+        if (!rel || !valid(rel.x) || !valid(rel.y)
+          || rel.y < -8 || rel.y > 150 || Math.abs(rel.x) > 45) return;
+        var name = String(stateName || '').toLowerCase();
+        var signKind = String(kind || '').toLowerCase();
+        var isStop = signKind === 'briefstop' || name.indexOf('basicstop') >= 0
+          || name.indexOf('stop') >= 0;
+        var isYield = signKind === 'yield' || name.indexOf('yield') >= 0;
+        var isSlow = signKind === 'slow' || name.indexOf('slow') >= 0;
+        var center = point(rel.x, rel.y, (valid(groundZ) ? groundZ : 0) + 2.35);
+        var poleBase = point(rel.x, rel.y, valid(groundZ) ? groundZ : 0);
+        if (!center || !poleBase) return;
+        var radius = clamp(center.s * 0.16, 5, 11);
+        var label = isStop ? 'STOP' : isYield ? 'YIELD' : isSlow ? 'SLOW' : 'SIGN';
+        ctx.strokeStyle = 'rgba(86,91,98,0.8)'; ctx.lineWidth = Math.max(0.8, radius * 0.12);
+        ctx.beginPath(); ctx.moveTo(poleBase.x, poleBase.y); ctx.lineTo(center.x, center.y + radius); ctx.stroke();
+        ctx.beginPath();
+        if (isStop) {
+          for (var i = 0; i < 8; i++) {
+            var a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+            var x = center.x + Math.cos(a) * radius, y = center.y + Math.sin(a) * radius;
+            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          }
+          ctx.closePath(); ctx.fillStyle = '#c9232b'; ctx.fill();
+          ctx.strokeStyle = '#ffffff'; ctx.lineWidth = Math.max(1, radius * 0.12); ctx.stroke();
+        } else if (isYield) {
+          ctx.moveTo(center.x, center.y + radius);
+          ctx.lineTo(center.x - radius * 0.88, center.y - radius * 0.62);
+          ctx.lineTo(center.x + radius * 0.88, center.y - radius * 0.62);
+          ctx.closePath(); ctx.fillStyle = '#f4f4f0'; ctx.fill();
+          ctx.strokeStyle = '#c9232b'; ctx.lineWidth = Math.max(1.2, radius * 0.2); ctx.stroke();
         } else {
-          resize();
+          ctx.moveTo(center.x, center.y - radius);
+          ctx.lineTo(center.x + radius, center.y);
+          ctx.lineTo(center.x, center.y + radius);
+          ctx.lineTo(center.x - radius, center.y);
+          ctx.closePath(); ctx.fillStyle = '#e4bd42'; ctx.fill();
+          ctx.strokeStyle = '#f7f1da'; ctx.lineWidth = Math.max(0.8, radius * 0.1); ctx.stroke();
+        }
+        ctx.fillStyle = isStop ? '#ffffff' : '#24272b';
+        ctx.font = 'bold ' + Math.max(6, radius * (isYield ? 0.46 : 0.52)) + 'px Arial, sans-serif';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(label, center.x, center.y);
+        if (valid(distance) && distance >= 0) {
+          ctx.fillStyle = 'rgba(245,247,250,0.94)';
+          ctx.font = 'bold ' + Math.max(7, radius * 0.72) + 'px Arial, sans-serif';
+          ctx.textBaseline = 'top'; ctx.fillText(Math.round(distance) + ' m', center.x, center.y + radius + 2);
+        }
+        ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+      }
+      function drawTraffic(pose, autopilotSignalWorld, reference) {
+        var lights = state.vision_traffic_lights_world || [];
+        for (var i = 0; i < lights.length; i++) {
+          var light = lights[i];
+          if (!valid(light.x) || !valid(light.y)) continue;
+          if (autopilotSignalWorld) {
+            var dx = light.x - autopilotSignalWorld.x, dy = light.y - autopilotSignalWorld.y;
+            if (dx * dx + dy * dy < 9) continue;
+          }
+          var rel = local(light, pose);
+          if (rel.y < 4 || rel.y > 135 || Math.abs(rel.x) > 42) continue;
+          var groundZ = valid(light.z) ? light.z - (pose.gz || 0) : 0;
+          var hasDirection = valid(light.dirx) && valid(light.diry);
+          var dirx = hasDirection ? light.dirx * pose.rx + light.diry * pose.ry : null;
+          var diry = hasDirection ? light.dirx * pose.fx + light.diry * pose.fy : null;
+          if (!roadLevelMatches(groundZ, rel.x, rel.y, reference)
+            || !fixtureDirectionMatches(dirx, diry, rel.x, rel.y, pose, reference)) continue;
+          drawTrafficLightFixture(rel, groundZ, trafficLightState(light), null);
         }
       }
-      setTimeout(initResize, 100);
+      function drawAutopilotSignal(pose, reference) {
+        var rel = null, groundZ = 0;
+        var worldSignal = state.autopilot_signal_world;
+        if (worldSignal && valid(worldSignal.x) && valid(worldSignal.y)) {
+          rel = local(worldSignal, pose);
+          groundZ = valid(worldSignal.z) ? worldSignal.z - (pose.gz || 0) : 0;
+        } else if (state.autopilot_signal_rel && valid(state.autopilot_signal_rel.x)
+          && valid(state.autopilot_signal_rel.y)) {
+          rel = state.autopilot_signal_rel;
+          groundZ = valid(rel.z) ? rel.z : 0;
+        }
+        if (!rel) return;
+        if (!roadLevelMatches(groundZ, rel.x, rel.y, reference)) return;
+        var kind = state.autopilot_signal_kind;
+        var stateName = state.autopilot_signal_state;
+        var name = String(stateName || '').toLowerCase();
+        var k = String(kind || '').toLowerCase();
+        var isTrafficLight = name.indexOf('trafficlight') >= 0 || k === 'go' || k === 'alert' || k === 'stop';
+        if (isTrafficLight) {
+          var lightState = stateName;
+          if (name.indexOf('red') < 0 && name.indexOf('yellow') < 0 && name.indexOf('green') < 0) {
+            lightState = k === 'go' ? 'green' : k === 'alert' ? 'yellow' : k === 'stop' ? 'red' : 'unknown';
+          }
+          drawTrafficLightFixture(rel, groundZ, lightState, state.autopilot_signal_stopdist);
+        } else {
+          drawRoadSign(rel, groundZ, kind, stateName, state.autopilot_signal_stopdist);
+        }
+      }
+      function drawSpeedLimitSign() {
+        var limit = Number(state.speed_limit);
+        if (!valid(limit) || limit <= 0) return;
+        var x = 48, y = 48, r = 25;
+        ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fillStyle = '#f4f5f3'; ctx.fill();
+        ctx.strokeStyle = '#d8232a'; ctx.lineWidth = 3.5; ctx.stroke();
+        ctx.fillStyle = '#17191c'; ctx.font = 'bold 17px Arial, sans-serif';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(String(Math.round(limit)), x, y + 1);
+        ctx.fillStyle = 'rgba(230,235,240,0.9)';
+        ctx.font = 'bold 8px Arial, sans-serif'; ctx.textBaseline = 'top';
+        ctx.fillText('LIMIT', x, y + r + 3);
+        if (state.speed_limit_source) {
+          ctx.font = '7px Arial, sans-serif';
+          ctx.fillText(String(state.speed_limit_source).toUpperCase(), x, y + r + 12);
+        }
+        ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+      }
+      function drawAutopilotSignalStatus() {
+        var rawState = String(state.autopilot_signal_state || '').toLowerCase();
+        var kind = String(state.autopilot_signal_kind || '').toLowerCase();
+        if (!rawState && !kind) return;
+        var label = rawState.indexOf('red') >= 0 && rawState.indexOf('yellow') >= 0 ? 'RED + YELLOW'
+          : rawState.indexOf('red') >= 0 ? 'RED'
+          : (rawState.indexOf('yellow') >= 0 || kind === 'alert') ? 'YELLOW'
+          : (rawState.indexOf('green') >= 0 || kind === 'go') ? 'GREEN'
+          : kind === 'briefstop' ? 'STOP'
+          : kind === 'yield' ? 'YIELD'
+          : kind === 'slow' ? 'SLOW'
+          : kind === 'stop' ? 'RED' : 'SIGNAL';
+        var distance = Number(state.autopilot_signal_stopdist);
+        var text = label + (valid(distance) && distance >= 0 ? ' · ' + Math.round(distance) + ' m' : '');
+        var width = clamp(text.length * 7.2 + 18, 72, 220);
+        var x = W - width - 12, y = 12, height = 25;
+        ctx.fillStyle = 'rgba(17,22,29,0.88)';
+        ctx.fillRect(x, y, width, height);
+        ctx.strokeStyle = 'rgba(185,198,214,0.6)'; ctx.lineWidth = 1;
+        ctx.strokeRect(x, y, width, height);
+        ctx.fillStyle = label === 'RED' || label === 'RED + YELLOW' || label === 'STOP'
+          ? 'rgba(255,115,105,0.98)' : label === 'GREEN' ? 'rgba(110,245,145,0.98)'
+          : label === 'YELLOW' || label === 'YIELD' || label === 'SLOW'
+            ? 'rgba(255,215,100,0.98)' : 'rgba(225,232,240,0.95)';
+        ctx.font = 'bold 11px Arial, sans-serif';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(text, x + width * 0.5, y + height * 0.5);
+        ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+      }
+      function drawPedestrians(pose) {
+        var peds = state.peds || [];
+        for (var i = 0; i < peds.length; i++) {
+          var p = peds[i];
+          var origin = world(p, newPose || pose);
+          var loc = local(origin, pose);
+          if (loc.y < 1 || loc.y > 80 || Math.abs(loc.x) > 28) continue;
+          var feetZ = valid(p.z) ? p.z - (pose.gz || 0) : 0;
+          var feet = point(loc.x, loc.y, feetZ), torso = point(loc.x, loc.y, feetZ + 1.12);
+          var head = point(loc.x, loc.y, feetZ + 1.73);
+          if (!feet || !head || !torso) continue;
+          ctx.fillStyle = 'rgba(173,177,178,0.86)';
+          ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = clamp(head.s * 0.055, 1, 3.8);
+          ctx.beginPath(); ctx.arc(head.x, head.y, clamp(head.s * 0.105, 1.3, 5), 0, Math.PI * 2); ctx.fill();
+          ctx.beginPath(); ctx.moveTo(torso.x, torso.y); ctx.lineTo(feet.x, feet.y);
+          ctx.moveTo(torso.x, torso.y); ctx.lineTo(torso.x - head.s * 0.22, torso.y + head.s * 0.32);
+          ctx.moveTo(torso.x, torso.y); ctx.lineTo(torso.x + head.s * 0.22, torso.y + head.s * 0.32); ctx.stroke();
+        }
+      }
+      function drawLidar(pose) {
+        var cloud = state.vision_lidar_world || [];
+        for (var i = 0; i < cloud.length; i++) {
+          var q = local(cloud[i], pose);
+          if (q.y < -5 || q.y > 90 || Math.abs(q.x) > 44) continue;
+          var p = point(q.x, q.y, clamp(cloud[i].z, 0, 3) * 0.55);
+          if (!p || p.x < 0 || p.x > W || p.y < 0 || p.y > H) continue;
+          // Neutral curb/wall evidence, not orange blobs obscuring the road.
+          ctx.globalAlpha = clamp((cloud[i].z || 0) * 0.17, 0.07, 0.32);
+          ctx.fillStyle = cloud[i].z < 0.35 ? '#778085' : '#aaa9a3';
+          var size = clamp(p.s * 0.045, 0.6, 2.4);
+          ctx.fillRect(p.x, p.y, size, size);
+        }
+        ctx.globalAlpha = 1;
+      }
+      function drawFrame(now) {
+        if (view.width < 32 || view.height < 32) return;
+        var pose = displayPose(now);
+        var scale = Math.max(view.width / W, view.height / H);
+        // With an unusually wide/short app, keep the entire vehicle in view.
+        if (view.width / view.height > 1.9 || view.width / view.height < 1.3) {
+          scale = Math.min(view.width / W, view.height / H);
+        }
+        ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+        ctx.fillStyle = '#131416';
+        ctx.fillRect(0, 0, view.width, view.height);
+        ctx.save();
+        ctx.translate(view.width * 0.5, view.height * 0.5);
+        ctx.scale(scale, scale);
+        ctx.translate(-W * 0.5, -H * 0.5);
 
-      $scope.$on('$destroy', function () {
-        if (probeTimer) clearInterval(probeTimer);
-        if (pollTimer) clearInterval(pollTimer);
-        clearInterval(_bgRenderInterval);
-        if (typeof unbind === 'function') unbind();
-        window.removeEventListener('resize', resize);
-        if (_resizeDebounce) clearTimeout(_resizeDebounce);
-        if (_resizeTimer) clearTimeout(_resizeTimer);
-        if (resizeObserver && resizeObserver.disconnect) resizeObserver.disconnect();
+        // The ground is visible all the way to the top. Dark atmospheric
+        // distance replaces the old huge black sky/horizon band.
+        ctx.fillStyle = gradient([[0, '#0d0e0f'], [0.2, '#111213'],
+          [0.5, '#151618'], [1, '#171819']]);
+        ctx.fillRect(0, 0, W, H);
+
+        var laneModel = pathLocal(state.vision_lane_world, pose);
+        var lane = laneModel;
+        var route = pathLocal(state.vision_route_world, pose);
+        var reference = route.length > 1 ? route : laneModel;
+        var prepared = prepareRoads(roadData.roads, pose, reference);
+        drawNetwork(prepared);
+        if (!prepared.length && !(roadData.total || state.autopilot_roads_total)) {
+          // No fabricated map. A quiet neutral surface until graph loads.
+          ctx.fillStyle = gradient([[0, '#0d0e0f'], [1, '#1a1b1d']]);
+          ctx.fillRect(0, H * 0.40, W, H * 0.60);
+        }
+        var farHaze = ctx.createLinearGradient(0, 20, 0, 125);
+        farHaze.addColorStop(0, 'rgba(12,13,14,0.56)');
+        farHaze.addColorStop(0.50, 'rgba(12,13,14,0.18)');
+        farHaze.addColorStop(1, 'rgba(12,13,14,0)');
+        ctx.fillStyle = farHaze; ctx.fillRect(0, 0, W, 125);
+
+        if (lane.length < 2) lane = route;
+        if (lane.length < 2) lane = nearestRoadPath(prepared);
+        var zones = intersectionZones(prepared, lane);
+        if (state.autopilot_active && route.length > 1) {
+          routeBand(route, state.lane_width || 3.5);
+        }
+        drawLaneGuides(laneModel.length >= 2 ? laneModel : null, zones);
+        drawLidar(pose);
+        drawTraffic(pose, state.autopilot_signal_world, reference);
+        drawAutopilotSignal(pose, reference);
+        drawPedestrians(pose);
+
+        var carList = [];
+        for (var id in newCars) {
+          if (!Object.prototype.hasOwnProperty.call(newCars, id)) continue;
+          var car = newCars[id], old = oldCars[id], t = pose.alpha;
+          var wx = old ? old.x + (car.x - old.x) * t : car.x;
+          var wy = old ? old.y + (car.y - old.y) * t : car.y;
+          var wz = old && valid(old.z) && valid(car.z)
+            ? old.z + (car.z - old.z) * t : car.z;
+          var lc = local({x: wx, y: wy}, pose);
+          if (lc.y < -10 || lc.y > 125 || Math.abs(lc.x) > 45) continue;
+          var hfx = car.fx, hfy = car.fy;
+          var angle = Math.atan2(hfx * pose.rx + hfy * pose.ry,
+            hfx * pose.fx + hfy * pose.fy);
+          carList.push({x: lc.x, y: lc.y, z: wz, angle: angle, car: car});
+        }
+        carList.sort(function(a, b) { return b.y - a.y; });
+        for (var vi = 0; vi < carList.length; vi++) {
+          var v = carList[vi];
+          var vehicleGroundZ = valid(v.z)
+            ? v.z - (Number(v.car.hei) || 1.5) * 0.5 - (pose.gz || 0) : 0;
+          drawNativeTrafficVehicle(v.x, v.y, v.angle, v.car.len, v.car.wid,
+            v.car.hei, vehicleGroundZ);
+        }
+        // This explicit flag comes from the canonical lights_state mode;
+        // stale low/high-beam or brake-light values must not latch the layer.
+        var egoRearLightsOn = isElectricsActive(state.ego_lights_on);
+        drawEgoVehicle(state.ego_len, state.ego_wid, state.ego_color, egoRearLightsOn);
+        drawSpeedLimitSign();
+        drawAutopilotSignalStatus();
+        ctx.restore();
+      }
+
+      function syncSize() {
+        var width = canvas.clientWidth, height = canvas.clientHeight;
+        if (width < 32 || height < 32) return;
+        var dpr = clamp(window.devicePixelRatio || 1, 1, 2);
+        var pxWidth = Math.round(width * dpr), pxHeight = Math.round(height * dpr);
+        if (canvas.width !== pxWidth || canvas.height !== pxHeight) {
+          canvas.width = pxWidth; canvas.height = pxHeight;
+        }
+        view.width = width; view.height = height; view.dpr = dpr;
+      }
+      function syncVehicleRenderRect() {
+        if (disposed || !canvas || !canvas.getBoundingClientRect) return;
+        var bounds = canvas.getBoundingClientRect();
+        var x = bounds.left, y = bounds.top, width = bounds.width, height = bounds.height;
+        if (width < 32 || height < 32) {
+          x = y = width = height = 0;
+        } else {
+          var aspect = W / H;
+          if (width / height > aspect) {
+            var fittedWidth = height * aspect;
+            x += (width - fittedWidth) * 0.5;
+            width = fittedWidth;
+          } else {
+            var fittedHeight = width / aspect;
+            y += (height - fittedHeight) * 0.5;
+            height = fittedHeight;
+          }
+          var dpr = clamp(window.devicePixelRatio || 1, 1, 2);
+          x = Math.round(x * dpr); y = Math.round(y * dpr);
+          width = Math.round(width * dpr); height = Math.round(height * dpr);
+        }
+        var signature = [x, y, width, height].join(',');
+        var now = Date.now();
+        if (signature === lastVehicleRect && now - lastVehicleRectSentAt < 500) return;
+        lastVehicleRect = signature;
+        lastVehicleRectSentAt = now;
+        try {
+          bngApi.engineLua('extensions.driver_assistance_angelo234.setAutopilotVisionViewRect(' +
+            x + ',' + y + ',' + width + ',' + height + ')');
+        } catch (e) { /* the extension may still be loading */ }
+      }
+      function renderLoop(now) {
+        if (disposed) return;
+        if (now - lastDraw > 32) {
+          syncSize();
+          drawFrame(now);
+          lastDraw = now;
+        }
+        raf = window.requestAnimationFrame(renderLoop);
+      }
+
+      function receive(raw) {
+        var data;
+        try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; }
+        catch (e) { return false; }
+        if (!data || typeof data !== 'object' || Array.isArray(data)
+          || (!data.vision_pose && !data.ego_color && !valid(data.speed))) return false;
+        var pose = normalizedPose(data.vision_pose);
+        if (pose) {
+          var now = (window.performance && performance.now) ? performance.now() : Date.now();
+          var jumped = newPose && (Math.abs(pose.x - newPose.x) > 25 ||
+            Math.abs(pose.y - newPose.y) > 25 ||
+            pose.fx * newPose.fx + pose.fy * newPose.fy < 0.25);
+          if (jumped) { oldPose = null; oldCars = {}; }
+          else { oldPose = newPose; oldCars = newCars; }
+          if (poseReceivedAt && !jumped) poseInterval = clamp(now - poseReceivedAt, 75, 220);
+          poseReceivedAt = now;
+          newPose = pose;
+          newCars = {};
+          var cars = data.nearby_vehicles || [];
+          for (var i = 0; i < cars.length; i++) {
+            var v = cars[i];
+            if (!valid(v.x) || !valid(v.y)) continue;
+            var wp = world(v, pose);
+            newCars[String(v.id != null ? v.id : i)] = {
+              x: wp.x, y: wp.y, z: valid(v.z) ? v.z : null,
+              fx: pose.fx * (valid(v.heading) ? v.heading : 1) +
+                pose.rx * (valid(v.hl) ? v.hl : 0),
+              fy: pose.fy * (valid(v.heading) ? v.heading : 1) +
+                pose.ry * (valid(v.hl) ? v.hl : 0),
+              len: v.len, wid: v.wid, hei: v.hei, color: v.color,
+              lights: !!v.lights, brake: !!v.brake, reverse: !!v.reverse
+            };
+          }
+        }
+        state = data;
+        canvas.title = 'ADAS+ Autopilot Vision: ' + (roadData.count || 0) +
+          ' nearby roads / ' + (roadData.total || data.autopilot_roads_total || 0) + ' map links' +
+          (valid(data.speed) ? ' / ' + Math.round(data.speed) + ' km/h' : '') +
+          (data.vision_vehicle_layer_active === true ? ' / native traffic vehicle meshes'
+            : data.vision_vehicle_layer_reason ? ' / native traffic rendering unavailable: ' + data.vision_vehicle_layer_reason : '') +
+          (roadData.error || data.autopilot_roads_error
+            ? ' (' + (roadData.error || data.autopilot_roads_error) + ')' : '');
+        return true;
+      }
+      function safeReceive(data) {
+        // messageFromEngine may pass either the raw status or a {source,data}
+        // envelope. Accept either shape; source names vary across UI bridges.
+        for (var depth = 0; depth < 3 && data && typeof data === 'object'
+          && Object.prototype.hasOwnProperty.call(data, 'data'); depth++) {
+          data = data.data;
+        }
+        if (typeof data === 'string' && data.indexOf('error') === 0) return false;
+        return receive(data);
+      }
+      function receiveRoadData(raw) {
+        var data;
+        try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; }
+        catch (e) { return; }
+        if (!data || typeof data !== 'object' || !Array.isArray(data.roads)) return;
+        roadData = {roads: data.roads, count: data.count || data.roads.length,
+          total: data.total || 0, error: data.error || null};
+      }
+      var unbind = $scope.$on('messageFromEngine', function (event, payload) {
+        if (!payload) return;
+        if (safeReceive(payload)) lastMessageAt = Date.now();
       });
-    }],
-    controllerAs: 'vm'
+
+      function poll() {
+        if (disposed || statusPollInFlight) return;
+        statusPollInFlight = true;
+        var requestId = ++statusPollSeq;
+        statusPollTimeout = setTimeout(function () {
+          if (requestId !== statusPollSeq) return;
+          statusPollInFlight = false;
+          statusPollTimeout = null;
+        }, 1500);
+        try {
+          bngApi.engineLua('extensions.driver_assistance_angelo234.getADASStatus()', function (data) {
+            if (requestId !== statusPollSeq) return;
+            statusPollInFlight = false;
+            if (statusPollTimeout) clearTimeout(statusPollTimeout);
+            statusPollTimeout = null;
+            if (!disposed) safeReceive(data);
+          });
+        } catch (e) {
+          if (requestId === statusPollSeq) {
+            statusPollInFlight = false;
+            if (statusPollTimeout) clearTimeout(statusPollTimeout);
+            statusPollTimeout = null;
+          }
+        }
+      }
+      function pollRoads() {
+        if (disposed) return;
+        bngApi.engineLua('extensions.driver_assistance_angelo234.getADASVisionRoadData()', function (data) {
+          if (disposed) return;
+          receiveRoadData(data);
+          // This is the comparatively large static-map payload. Five requests
+          // per second are enough; ego motion is interpolated every frame.
+          roadTimer = setTimeout(pollRoads, 450);
+        });
+      }
+      function probe() {
+        if (disposed) return;
+        bngApi.engineLua('(extensions.driver_assistance_angelo234 or {}).getADASStatus ~= nil', function (present) {
+          if (disposed) return;
+          // Keep engine messages as the fast path, but poll at a bounded rate
+          // whenever that stream goes quiet. This prevents a frozen canvas if
+          // the UI message bridge drops/bypasses messageFromEngine broadcasts.
+          if (present === true) {
+            poll();
+            pollRoads();
+            statusTimer = setInterval(function () {
+              if (!lastMessageAt || Date.now() - lastMessageAt > 300) poll();
+            }, 180);
+          }
+          else probeTimer = setTimeout(probe, 1000);
+        });
+      }
+      if (window.ResizeObserver) {
+        resizeObserver = new window.ResizeObserver(syncSize);
+        resizeObserver.observe(canvas);
+      }
+      window.addEventListener('resize', syncSize);
+      window.addEventListener('resize', syncVehicleRenderRect);
+      syncSize();
+      syncVehicleRenderRect();
+      vehicleRectTimer = setInterval(syncVehicleRenderRect, 250);
+      raf = window.requestAnimationFrame(renderLoop);
+      probeTimer = setTimeout(probe, 200);
+      $scope.$on('$destroy', function () {
+        disposed = true;
+        if (roadTimer) clearTimeout(roadTimer);
+        if (probeTimer) clearTimeout(probeTimer);
+        if (statusTimer) clearInterval(statusTimer);
+        if (statusPollTimeout) clearTimeout(statusPollTimeout);
+        if (vehicleRectTimer) clearInterval(vehicleRectTimer);
+        statusPollSeq++;
+        statusPollInFlight = false;
+        if (raf) window.cancelAnimationFrame(raf);
+        if (resizeObserver) resizeObserver.disconnect();
+        if (typeof unbind === 'function') unbind();
+        window.removeEventListener('resize', syncSize);
+        window.removeEventListener('resize', syncVehicleRenderRect);
+        try {
+          bngApi.engineLua('extensions.driver_assistance_angelo234.setAutopilotVisionViewRect(0,0,0,0)');
+        } catch (e) { /* game instance may already be stopping */ }
+      });
+    }]
   };
 }]);

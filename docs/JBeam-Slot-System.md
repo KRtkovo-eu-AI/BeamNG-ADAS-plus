@@ -1,6 +1,6 @@
 # ADAS+ JBeam Slot System Documentation
 
-> **Version:** 2.01+ | **Last Updated:** 2026-06-30
+> **Version:** 3.00 | **Last Updated:** 2026-12-14 (slots2 migration for BeamNG 0.40)
 
 This document describes how the ADAS+ mod integrates with BeamNG's part slot system, how to install ADAS systems on vehicles, and how to create custom vehicle configs.
 
@@ -37,7 +37,7 @@ ADAS+ uses BeamNG's **slot system** to attach electronic control units (ECUs) an
 ### Part Hierarchy Rules
 
 1. **Main slot** (`driver_assistance_angelo234_mainslot`) must be installed first — it replaces the license plate design.
-2. **Child slots** are listed in the `"slots"` array of their parent JBeam definition.
+2. **Child slots** are listed in the `"slots2"` array of their parent JBeam definition.
 3. **Nested slots** allow feature grouping: `obstacle_collision_mitigation_angelo234` is a parent that contains LiDAR, AEB, Lane Centering, Autopilot, Auto Park, and Evasive Steering.
 4. **Sibling parts** (e.g., `acc_angelo234` and `forward_collision_mitigation_angelo234`) are independent and can be installed/uninstalled separately.
 
@@ -114,15 +114,24 @@ Create `vehicles/common/<part_name>.jbeam`:
 
 ### 2. Add to Parent Slot
 
-Edit the parent JBeam's `"slots"` array:
+Edit the parent JBeam's `"slots2"` array (the slot format used by BeamNG
+0.40+; the legacy v1 `"slots"` format is still converted by the game, but
+new parts must use slots2):
 
 ```json
-"slots": [
-  ["type", "default", "description"],
-  ["<part_name>", "<part_name>", "Description"],
+"slots2": [
+  ["name", "allowTypes", "denyTypes", "default", "description"],
+  ["<part_name>", ["<part_name>"], [], "<part_name>", "Description"],
   ...
 ]
 ```
+
+`getPart()` in `extraUtils.lua` resolves installed parts from all of the
+structures the current slot system maintains (`vdata.activePartsData`,
+`vdata.activeParts`, `vdata.slotPartMap`, `config.parts` and
+`config.partsTree`), so detection keeps working whether the vehicle was
+spawned from a flat `.pc` parts map or from a partsTree produced by the
+vehicle configurator. Do not gate systems on `activePartsData` alone.
 
 ### 3. Register in Lua
 

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Autopilot Vision — design fixture</title>
+  <style>
+    html, body { background: #050505; margin: 0; color: #aaa; font: 12px Arial; }
+    #frame { width: 800px; height: 450px; overflow: hidden; }
+    canvas { display: block; width: 100%; height: 100%; }
+    #small { width: 340px; height: 191px; margin-top: 12px; overflow: hidden; }
+    #small canvas { width: 100%; height: 100%; }
+  </style>
+  <script>
+    window.angular = {module: function () { return {directive: function (name, def) {
+      window.visionDirective = def[0]();
+    }}; }};
+    window.__visionPreviewCalls = {status: 0, roads: 0};
+    window.bngApi = {engineLua: function (expr, cb) {
+      if (expr.indexOf('getADASStatus()') >= 0) {
+        window.__visionPreviewCalls.status++;
+        var sample = Object.assign({}, window.visionFixture,
+          {speed: 20 + window.__visionPreviewCalls.status});
+        cb(sample);
+      }
+      else if (expr.indexOf('getADASVisionRoadData()') >= 0) {
+        window.__visionPreviewCalls.roads++;
+        cb({
+          roads: window.visionFixture.vision_roads_world,
+          count: window.visionFixture.vision_roads_world.length,
+          total: window.visionFixture.autopilot_roads_total
+        });
+      }
+      else cb(true);
+    }};
+  </script>
+  <script src="app.next.js"></script>
+</head>
+<body>
+  <div id="frame"><canvas aria-label="Autopilot Vision mockup fixture"></canvas></div>
+  <div id="small"><canvas aria-label="Autopilot Vision compact fixture"></canvas></div>
+  <script>
+    (function () {
+      var roads = [];
+      function link(id, x1, y1, x2, y2, r1, r2, d1, d2) {
+        roads.push({id: id, x1: x1, y1: y1, x2: x2, y2: y2,
+          r1: r1, r2: r2, d1: d1, d2: d2, drivability: 1});
+      }
+      var spine = [-35, -18, 0, 18, 34, 43, 52, 70, 92, 116, 145];
+      for (var i = 1; i < spine.length; i++) {
+        link('main' + i, -4.1, spine[i - 1], -4.1, spine[i],
+          i === 5 ? 8.5 : 8, i === 5 ? 8.5 : 8,
+          i === 5 ? 4 : 2, i === 4 ? 4 : 2);
+      }
+      var across = [-115, -75, -40, -18, -4.1, 14, 40, 78, 115];
+      for (var j = 1; j < across.length; j++) {
+        link('cross' + j, across[j - 1], 43, across[j], 43,
+          6.5, 6.5, j === 5 ? 4 : 2, j === 4 ? 4 : 2);
+      }
+      var lane = [];
+      for (var y = -9; y <= 145; y += 3) lane.push({x: 0, y: y});
+      window.visionFixture = {
+        vision_pose: {x: 0, y: 0, z: 0, gz: 0, fx: 0, fy: 1},
+        vision_roads_world: roads, autopilot_roads_count: roads.length, autopilot_roads_total: 5000,
+        vision_lane_world: lane, vision_route_world: lane,
+        vision_lane_base_offset: 4.125, lane_width: 2.75,
+        vision_lane_one_way: false,
+        lane_offsets: [-1.375, 1.375, 4.125],
+        road_left_edge: -2.75, road_right_edge: 6.0,
+        autopilot_active: true, lane_centering_active: true,
+        speed_limit: '50', speed_limit_active: true, speed_limit_source: 'map',
+        autopilot_signal_world: {x: 0, y: 38, z: 0},
+        autopilot_signal_rel: {x: 0, y: 38, z: 0},
+        autopilot_signal_state: 'redTrafficLight', autopilot_signal_kind: 'stop',
+        autopilot_signal_stopdist: 38,
+        ego_len: 4.5, ego_wid: 1.9, ego_hei: 1.5, ego_color: {r: 212, g: 35, b: 27},
+        ego_lights: 1, ego_lowbeam: 1, ego_highbeam: 0,
+        ego_brake: 0, ego_brakelights: 0, ego_reverse: false,
+        nearby_vehicles: [
+          {id: 'blue1', x: -2.6, y: 37, heading: 0.55, hl: -0.83, len: 4.4, wid: 1.85, hei: 1.5,
+            color: {r: 64, g: 127, b: 193}, lights: false, brake: false},
+          {id: 'blue2', x: 0.5, y: 49, heading: 0.18, hl: 0.98, len: 4.5, wid: 1.85, hei: 1.5,
+            color: {r: 70, g: 132, b: 198}, lights: false, brake: false},
+          {id: 'left1', x: -18, y: 22, heading: 1, hl: 0, len: 4.4, wid: 1.9, hei: 1.5,
+            color: {r: 139, g: 140, b: 140}},
+          {id: 'left2', x: -52, y: 41, heading: -0.3, hl: -0.95, len: 4.3, wid: 1.85, hei: 1.5,
+            color: {r: 131, g: 134, b: 136}},
+          {id: 'right1', x: 39, y: 49, heading: 0.1, hl: 0.99, len: 4.4, wid: 1.85, hei: 1.5,
+            color: {r: 136, g: 139, b: 143}},
+          {id: 'right2', x: 62, y: 58, heading: 0.2, hl: -0.98, len: 4.2, wid: 1.85, hei: 1.5,
+            color: {r: 136, g: 139, b: 143}},
+          {id: 'far1', x: -2.0, y: 104, heading: 1, hl: 0, len: 4.1, wid: 1.85, hei: 1.5,
+            color: {r: 65, g: 72, b: 89}, lights: true, brake: true},
+          {id: 'far2', x: 4.2, y: 105, heading: 1, hl: 0, len: 4.1, wid: 1.85, hei: 1.5,
+            color: {r: 65, g: 72, b: 89}, lights: true, brake: true}
+        ],
+        peds: [{x: -7, y: 61}], autopilot_turn_dir: -1,
+        vision_traffic_lights_world: [{x: -3, y: 120, r: 1, g: 0, b: 0, state: 'red'},
+          {x: 2, y: 120, r: 1, g: 0.7, b: 0, state: 'yellow'},
+          {x: 8, y: 120, r: 0, g: 1, b: 0, state: 'green'}]
+      };
+      function start(canvas) {
+        var listeners = {};
+        var scope = {$on: function (name, cb) { listeners[name] = cb; return function () {}; }};
+        var element = {find: function () { return [canvas]; }};
+        var controller = window.visionDirective.controller;
+        controller[controller.length - 1](scope, element);
+      }
+      start(document.querySelector('#frame canvas'));
+      start(document.querySelector('#small canvas'));
+    })();
+  </script>
+</body>
+</html>

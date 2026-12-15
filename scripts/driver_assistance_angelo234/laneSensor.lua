@@ -52,10 +52,28 @@ end
 
 -- Scan the road ahead using ray casts to estimate lane boundaries and heading.
 -- Returns lane width, lateral offset from center and road direction.
-local function sense(veh)
+-- Optimised: the (expensive) ray scan runs at most every 0.1 s and the
+-- smoothed estimate is reused between scans; smoothing is time-based
+-- (tau ~0.3 s) instead of a fixed per-call factor, which previously lagged
+-- ~1.6 s behind curves. Works lidar-only when the road graph has no nodes
+-- here (per-field fallback below), so markings/edges still guide the car.
+local function sense(veh, dt)
   if not veh then return nil end
   local veh_props = extra_utils.getVehicleProperties(veh)
   if not veh_props then return nil end
+
+  local now = os.clock()
+  if M._cacheAt and (now - M._cacheAt) < 0.1 and M.prev_width then
+    return {
+      lane_width = M.prev_width,
+      lateral_offset = M.prev_offset,
+      road_dir = M.prev_dir,
+      future_dir = M.prev_future_dir,
+      curvature = M.prev_curvature,
+    }
+  end
+  local scanDt = M._cacheAt and (now - M._cacheAt) or (dt or 0.1)
+  M._cacheAt = now
 
   local wps = extra_utils.getWaypointStartEndAdvanced(veh_props, veh_props, veh_props.center_pos, M.prev_wps)
   M.prev_wps = wps
@@ -90,7 +108,9 @@ local function sense(veh)
     if fwd > 0 then
       local lat = rel:dot(right)
       local vert = rel:dot(up)
-      if math.abs(vert) < 0.3 and math.abs(lat) < 5 then
+      -- Road-surface hits sit below the scan origin (~0.5 m under it on
+      -- flat ground, further on crests/dips); walls/vehicles are above it.
+      if vert > -1.3 and vert < 0.2 and math.abs(lat) < 5 then
         if lat < 0 then
           left_pts[#left_pts + 1] = {fwd, lat}
         else
@@ -176,7 +196,8 @@ local lane_width, lateral_offset, road_dir, future_dir, curvature
 
   if not lane_width or not lateral_offset or not road_dir then return nil end
 
-  local smooth = 0.02
+  local smooth = 1 - math.exp(-math.max(scanDt, 0.01) / 0.3)
+  if smooth < 0.05 then smooth = 0.05 elseif smooth > 0.6 then smooth = 0.6 end
   M.prev_width = M.prev_width and (M.prev_width + (lane_width - M.prev_width) * smooth) or lane_width
   M.prev_offset = M.prev_offset and (M.prev_offset + (lateral_offset - M.prev_offset) * smooth) or lateral_offset
   M.prev_dir = M.prev_dir and (M.prev_dir + (road_dir - M.prev_dir) * smooth):normalized() or road_dir
@@ -197,5 +218,19 @@ local lane_width, lateral_offset, road_dir, future_dir, curvature
 end
 
 M.sense = sense
+
+function M.reset()
+  M.prev_wps = nil
+  M.prev_width = nil
+  M.prev_offset = nil
+  M.prev_dir = nil
+  M.prev_future_dir = nil
+  M.prev_curvature = nil
+  M._cacheAt = nil
+end
+
+-- Exports for tests
+M._fitLine = fitLine
+M._clampDelta = clampDelta
 
 return M

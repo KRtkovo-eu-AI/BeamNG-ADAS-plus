@@ -1,0 +1,19 @@
+{
+  "author": "KRtekTM (camera logic adapted from kangkang's Backup Camera App, resource 40324)",
+  "css": {
+    "height": "260px",
+    "left": "900px",
+    "min-height": "140px",
+    "min-width": "220px",
+    "top": "400px",
+    "width": "340px"
+  },
+  "description": "Live reverse camera (RenderView + ImGui guide lines, adapted from kangkang's Backup Camera App) with rear obstacle distance.",
+  "directive": "reverseCameraApp",
+  "domElement": "<reverse-camera-app></reverse-camera-app>",
+  "name": "ADAS+ Reverse Camera",
+  "types": [
+    "ui.apps.categories.examples"
+  ],
+  "version": "1.0.0"
+}

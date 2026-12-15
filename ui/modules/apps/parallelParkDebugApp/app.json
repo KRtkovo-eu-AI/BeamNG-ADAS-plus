@@ -1,0 +1,19 @@
+{
+  "author": "KRtekTM",
+  "css": {
+    "height": "300px",
+    "left": "1050px",
+    "min-height": "170px",
+    "min-width": "240px",
+    "top": "100px",
+    "width": "400px"
+  },
+  "description": "Parallel parking assistant debug view: top-down view of the parked cars, the detected gap, planned reverse arc and live maneuver values.",
+  "directive": "parallelParkDebugApp",
+  "domElement": "<parallel-park-debug-app></parallel-park-debug-app>",
+  "name": "ADAS+ Parallel Park Debug",
+  "types": [
+    "ui.apps.categories.examples"
+  ],
+  "version": "1.0.0"
+}

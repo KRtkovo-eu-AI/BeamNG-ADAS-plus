@@ -65,23 +65,132 @@ local function getTrafficSide()
   return nil
 end
 
--- getPlayerVehicleData() is fetched once per frame and reused between the ~40
--- getPart() checks per frame (every system gates on it). beginFrame() invalidates.
-local part_cache = { data = nil, valid = false, active = false }
+-- Installed-part detection (BeamNG 0.40 slots2/partsTree slot system).
+--
+-- The legacy single lookup
+--   getPlayerVehicleData().vdata.activePartsData[partName]
+-- is not reliable on its own any more: depending on how the vehicle was
+-- spawned (flat ".pc" parts map, partsTree from the vehicle configurator,
+-- cached vehicle bundle, renamed slots2 slots), a chosen part may only be
+-- recorded in vdata.slotPartMap / vdata.activeParts / config.partsTree /
+-- config.parts. Every ADAS system gates on getPart(), so resolve the
+-- installed set from ALL of those sources. The set is cached per
+-- vehicle-data table, rebuilt once per frame (beginFrame) and whenever the
+-- player vehicle-data table identity changes (vehicle switch / parts
+-- respawn) -- a stale set from the previous vehicle must never be reused.
+local part_cache = { vehData = nil, set = nil, valid = false, active = false }
 
-local function getPart(partName)
-  local vehData
-  if part_cache.active and part_cache.valid then
-    vehData = part_cache.data
-  else
-    vehData = core_vehicle_manager.getPlayerVehicleData()
-    if part_cache.active then
-      part_cache.data = vehData
-      part_cache.valid = true
+local function resolvePlayerVehData()
+  local cvm = rawget(_G, 'core_vehicle_manager')
+  if type(cvm) ~= 'table' and type(extensions) == 'table' then
+    cvm = extensions.core_vehicle_manager
+  end
+  if type(cvm) ~= 'table' then return nil end
+  if type(cvm.getPlayerVehicleData) == 'function' then
+    local ok, res = pcall(cvm.getPlayerVehicleData)
+    if ok and type(res) == 'table' then return res end
+    local ok2, res2 = pcall(cvm.getPlayerVehicleData, cvm)
+    if ok2 and type(res2) == 'table' then return res2 end
+  end
+  local beObj = rawget(_G, 'be')
+  if type(cvm.getVehicleData) == 'function' and beObj then
+    local ok, id = pcall(function() return beObj:getPlayerVehicleID(0) end)
+    if ok and id ~= nil then
+      local ok2, res = pcall(function() return cvm.getVehicleData(id) end)
+      if ok2 and type(res) == 'table' then return res end
+      local ok3, res3 = pcall(cvm.getVehicleData, cvm, id)
+      if ok3 and type(res3) == 'table' then return res3 end
     end
   end
-  if not vehData then return nil end
-  return vehData.vdata.activePartsData[partName]
+  return nil
+end
+
+local function addInstalledPart(set, partName, value)
+  if type(partName) ~= 'string' or partName == '' or partName == 'none' then return end
+  if set[partName] == nil then
+    set[partName] = value
+    if set[partName] == nil then set[partName] = true end
+  end
+end
+
+local function collectInstalledParts(vehData)
+  local set = {}
+  if type(vehData) ~= 'table' then return set end
+  local vdata = vehData.vdata or vehData.data or vehData
+  if type(vdata) == 'table' then
+    local activePartsData = vdata.activePartsData
+    if type(activePartsData) == 'table' then
+      for key, partData in pairs(activePartsData) do
+        addInstalledPart(set, key, partData)
+        if type(partData) == 'table' then
+          -- NOTE: do not add partData.slotType: lidar_aerial_angelo234 shares
+          -- the lidar_angelo234 slotType, and callers rely on telling the
+          -- ground and aerial LiDAR variants apart by part name.
+          addInstalledPart(set, partData.partName, partData)
+        end
+      end
+    end
+    local activeParts = vdata.activeParts
+    if type(activeParts) == 'table' then
+      for path, partName in pairs(activeParts) do
+        addInstalledPart(set, partName, true)
+        if type(path) == 'string' then
+          -- partPath ends with the chosen part name
+          addInstalledPart(set, path:match('([^/]+)$'), true)
+        end
+      end
+    end
+    local slotPartMap = vdata.slotPartMap
+    if type(slotPartMap) == 'table' then
+      for _, partName in pairs(slotPartMap) do
+        addInstalledPart(set, partName, true)
+      end
+    end
+  end
+  local config = vehData.config
+  if type(config) == 'table' then
+    local flatParts = config.parts
+    if type(flatParts) == 'table' then
+      for _, partName in pairs(flatParts) do
+        addInstalledPart(set, partName, true)
+      end
+    end
+    local function walkPartsTree(node, depth)
+      if type(node) ~= 'table' or depth > 64 then return end
+      addInstalledPart(set, node.chosenPartName, true)
+      local children = node.children
+      if type(children) == 'table' then
+        for _, child in pairs(children) do
+          walkPartsTree(child, depth + 1)
+        end
+      end
+    end
+    walkPartsTree(config.partsTree, 0)
+  end
+  return set
+end
+
+local function invalidatePartCache()
+  part_cache.vehData = nil
+  part_cache.set = nil
+  part_cache.valid = false
+end
+
+local function getPart(partName)
+  if type(partName) ~= 'string' or partName == '' then return nil end
+  local vehData = resolvePlayerVehData()
+  if not vehData then
+    invalidatePartCache()
+    return nil
+  end
+  if part_cache.valid and part_cache.set ~= nil and part_cache.vehData == vehData then
+    return part_cache.set[partName]
+  end
+  local set = collectInstalledParts(vehData)
+  part_cache.vehData = vehData
+  part_cache.set = set
+  part_cache.valid = true
+  return set[partName]
 end
 
 local vehs_props_reusing = {}
@@ -153,6 +262,7 @@ local function resetAllMotionStates()
   ghost_cache = {}
   current_time = 0
   frame_counter = 0
+  invalidatePartCache()
 end
 
 local function safeCallMethod(obj, name)
@@ -1139,6 +1249,7 @@ M.isVehicleGhost = isVehicleGhost
 M.getRoadRules = getRoadRules
 M.getTrafficSide = getTrafficSide
 M.beginFrame = beginFrame
+M.invalidatePartCache = invalidatePartCache
 M.resetVehicleMotionState = resetVehicleMotionState
 M.resetAllMotionStates = resetAllMotionStates
 

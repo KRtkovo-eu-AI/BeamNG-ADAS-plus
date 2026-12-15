@@ -1,30 +1,3 @@
-<div class="bngApp autopilot-vision" layout="column" style="background: #111; overflow: hidden;">
-  <canvas id="apCanvas" width="500" height="400" style="width: 100%; height: 100%;"></canvas>
-
-  <!-- HUD Overlay -->
-  <div class="hud-overlay">
-    <!-- Top bar: speed + autopilot status -->
-    <div class="hud-top">
-      <div class="hud-speed">
-        <span class="hud-speed-value">{{ vm.speed | number:0 }}</span>
-      </div>
-      <div class="hud-autopilot" ng-class="{ active: vm.autopilot_active, standby: vm.lane_centering_active }">
-        {{ vm.autopilot_status_text }}
-      </div>
-    </div>
-
-    <!-- Bottom bar -->
-    <div class="hud-bottom">
-      <div class="hud-driving-profile">{{ vm.driving_profile | uppercase }}</div>
-      <div class="hud-speed-limit" ng-if="vm.speed_limit">
-        <span class="hud-sl-value">{{ vm.speed_limit }}</span>
-      </div>
-    </div>
-
-    <!-- ACC info overlay (top-right) -->
-    <div class="hud-acc-info" ng-if="vm.acc_active">
-      <div class="hud-acc-set">{{ vm.acc_set_speed | number:0 }}</div>
-      <div class="hud-acc-follow">Follow {{ vm.following_time }}s</div>
-    </div>
-  </div>
+<div class="bngApp autopilot-vision" layout="column">
+  <canvas id="apCanvas" width="800" height="450" aria-label="ADAS+ Autopilot Vision"></canvas>
 </div>

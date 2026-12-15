@@ -1,0 +1,19 @@
+{
+  "author": "KRtekTM (camera logic adapted from kangkang's Surround View Camera, resource 40325)",
+  "css": {
+    "height": "460px",
+    "left": "0px",
+    "min-height": "280px",
+    "min-width": "160px",
+    "top": "0px",
+    "width": "260px"
+  },
+  "description": "Top-down surround view with trajectory ribbon (auto in Reverse, manual toggle), adapted from kangkang's Surround View Camera.",
+  "directive": "surroundViewApp",
+  "domElement": "<surround-view-app></surround-view-app>",
+  "name": "ADAS+ Surround View",
+  "types": [
+    "ui.apps.categories.examples"
+  ],
+  "version": "1.0.0"
+}

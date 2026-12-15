@@ -1,6 +1,6 @@
 # ADAS+ Lua API Reference
 
-> **Version:** 2.01+ | **Last Updated:** 2026-06-30
+> **Version:** 3.00 | **Last Updated:** 2026-12-14
 
 This document describes all public functions of the ADAS+ mod's Lua API. Each module exports a table `M` of public functions.
 

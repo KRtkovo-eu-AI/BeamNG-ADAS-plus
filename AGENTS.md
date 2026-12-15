@@ -1,0 +1,1 @@
+V "E:\SteamLibrary\steamapps\common\BeamNG.drive\" najdeš aktuální verzi hry vèetnì scriptù pro prostudování kvùli kompatibilitì, v "I:\_projects\salamander\build\salamander\Release clean_x64\plugins\extension-runtimes\luaruntime\runtime\lua.exe" najdeš LUA runtime. projdi klidnì i logy ze hry, kdyby ti to pomohlo. "C:\Users\ok\AppData\Local\BeamNG\BeamNG.drive\current\"

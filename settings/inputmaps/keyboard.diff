@@ -14,6 +14,7 @@
     {"action":"toggle_tsr","control":"numpad8"},
     {"action":"toggle_evasive_steering","control":"numpad9"},
     {"action":"toggle_auto_park","control":"numpad6"},
+    {"action":"toggle_park_entry_mode","control":"numpad7"},
     {"action":"cycle_driving_profile","control":"numpad3"},
     {"action":"toggle_overtake","control":"numpad5"},
     {"action":"toggle_lca_sound","control":"numpad1"},

@@ -134,10 +134,18 @@ local function reset()
   setSignal(be:getPlayerVehicle(0), 0)
 end
 
-function M.update(dt, veh, veh_props, lcas_ref, params)
+function M.update(dt, veh, veh_props, lcas_ref, params, signalStopActive)
   if not dt or not veh or not veh_props or not lcas_ref then
     if state ~= STATE_IDLE then reset() end
     return
+  end
+
+  if signalStopActive then
+    -- A red light/stop hold is an intentional queue. Cancel any lane change
+    -- already in progress rather than treating the stopped lead vehicle as a
+    -- reason to pass it.
+    if state ~= STATE_IDLE then reset() end
+    return false
   end
   
   if not M._enabled then
