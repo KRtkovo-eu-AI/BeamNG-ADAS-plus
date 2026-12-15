@@ -384,4 +384,86 @@ describe('extension', function()
     expect(status.ego_lights).toEqual(0)
     expect(status.ego_lights_on).toEqual(false)
   end)
+
+  it('filters other-level vehicles from Vision while retaining same-level crossing traffic', function()
+    local function vector(x, y, z)
+      local value = {x = x, y = y, z = z}
+      function value:dot(other) return self.x * other.x + self.y * other.y + self.z * other.z end
+      function value:length() return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z) end
+      return setmetatable(value, {__sub = function(a, b)
+        return vector(a.x - b.x, a.y - b.y, a.z - b.z)
+      end})
+    end
+
+    local ego = {getID = function() return 1 end,
+      getJBeamFilename = function() return 'ego' end,
+      getElectrics = function() return {} end}
+    local crossing = {getID = function() return 2 end,
+      getJBeamFilename = function() return 'traffic' end,
+      getElectrics = function() return {} end}
+    local underpass = {getID = function() return 3 end,
+      getJBeamFilename = function() return 'traffic' end,
+      getElectrics = function() return {} end}
+    local properties = {
+      [ego] = {id = 1, center_pos = vector(0, 0, 8.8), dir = vector(1, 0, 0),
+        dir_right = vector(0, -1, 0), speed = 0, half_x = 0.9, half_y = 2.2, half_z = 0.8},
+      [crossing] = {id = 2, center_pos = vector(20, 0, 8.8), dir = vector(0, 1, 0),
+        speed = 5, half_x = 0.9, half_y = 2.2, half_z = 0.8},
+      [underpass] = {id = 3, center_pos = vector(20, 0, 0.8), dir = vector(0, 1, 0),
+        speed = 5, half_x = 0.9, half_y = 2.2, half_z = 0.8},
+    }
+    local roadNetwork = dofile('scripts/driver_assistance_angelo234/visionRoadNetwork.lua')
+    local modules = {
+      extraUtils = {
+        getPart = function() return false end,
+        getVehicleProperties = function(object) return properties[object] end,
+        isVehicleGhost = function() return false end,
+      },
+      sensorSystem = {}, forwardCollisionMitigationSystem = {},
+      reverseCollisionMitigationSystem = {}, accSystem = {}, hillStartAssistSystem = {},
+      autoHeadlightSystem = {}, logger = {}, obstacleBrakingSystem = {},
+      laneCenteringAssistSystem = {getLaneData = function() return nil end},
+      virtualLidar = {}, driftProximity = {},
+      lidarPcdPublisher = {configure = function() end, setEnabled = function() end},
+      lidarPcdStreamServer = {stop = function() end},
+      trafficSignRecognition = {
+        getDisplaySpeedLimit = function() return nil end,
+        getSpeedLimit = function() return nil end,
+        isSpeedLimitActive = function() return false end,
+        getSpeedLimitSource = function() return nil end,
+      },
+      drivingProfiles = {getProfileLabel = function() return 'Comfort' end},
+      autoParkAssist = {
+        isActive = function() return false end,
+        getState = function() return 'idle' end,
+        getStatusText = function() return '' end,
+      },
+      overtakeAssist = {
+        getState = function() return 'idle' end,
+        isActive = function() return false end,
+        getDirection = function() return nil end,
+      },
+      visionRoadNetwork = roadNetwork,
+      autopilotAssist = {},
+      inputActionRegistration = {},
+      autopilotVisionVehicleLayer = {isActive = function() return false end},
+    }
+    for name, module in pairs(modules) do
+      package.loaded['scripts/driver_assistance_angelo234/' .. name] = module
+    end
+    package.loaded['controlSystems'] = {}
+    _G.be = {
+      getPlayerVehicle = function() return ego end,
+      getObjectCount = function() return 3 end,
+      getObject = function(_, index) return ({ego, crossing, underpass})[index + 1] end,
+    }
+    _G.newExponentialSmoothing = function() return {get = function(_, value) return value end} end
+    _G.electrics_values_angelo234 = nil
+
+    local extension = require('scripts/driver_assistance_angelo234/extension')
+    local status = extension.getADASStatus()
+    expect(#status.nearby_vehicles).toEqual(1)
+    expect(status.nearby_vehicles[1].id).toEqual(2)
+    expect(status.nearby_vehicles[1].heading).toEqual(0)
+  end)
 end)

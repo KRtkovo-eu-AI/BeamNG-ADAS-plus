@@ -117,6 +117,86 @@ describe('autopilotAssist route geometry', function()
   end)
 end)
 
+describe('autopilotAssist left-turn right-of-way', function()
+  it('slows for opposing through traffic, holds before the turn, then releases when it clears', function()
+    local ownObject = {getID = function() return 1 end}
+    local opposing = {
+      getID = function() return 2 end,
+      props = {
+        id = 2, center_pos = {x = 35, y = 0, z = 0},
+        dir = {x = -1, y = 0, z = 0}, speed = 12,
+        half_x = 0.9, half_y = 2.2, half_z = 0.8,
+      },
+    }
+    local objects = {ownObject, opposing}
+    local gm = {
+      routePlanner = {
+        path = {
+          {pos = {x = 0, y = 0, z = 0}, distToTarget = 80},
+          {pos = {x = 10, y = 0, z = 0}},
+          {pos = {x = 20, y = 0, z = 0}, wp = 'junction'},
+          {pos = {x = 20, y = 10, z = 0}},
+          {pos = {x = 20, y = 30, z = 0}, wp = 'destination'},
+        },
+        getNextFixedWP = function() return {x = 20, y = 30, z = 0} end,
+      },
+    }
+    local m = load({
+      groundMarkers = gm,
+      be = {
+        getObjectCount = function() return #objects end,
+        getObject = function(_, index) return objects[index + 1] end,
+      },
+      getVehicleProperties = function(vehicle) return vehicle and vehicle.props end,
+    })
+    local veh = {getID = function() return 1 end, queueLuaCommand = function() end}
+    local props = {
+      id = 1, center_pos = {x = 0, y = 0, z = 0},
+      dir = {x = 1, y = 0, z = 0}, dir_right = {x = 0, y = -1, z = 0},
+      speed = 10, half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local function update()
+      return m.update(0.15, {veh = veh, props = props, scanVehicles = true})
+    end
+
+    local approach = update()
+    expect(approach.turnDir).toEqual(-1)
+    expect(approach.leftTurnYield).toEqual(true)
+    expect(approach.leftTurnYieldVehicleId).toEqual(2)
+    expect(approach.speedCapMs < props.speed).toEqual(true)
+    expect(approach.hold).toEqual(false) -- brake early; do not stop far from the junction
+
+    props.center_pos.x = 5
+    props.speed = 2
+    opposing.props.center_pos.x = 15
+    local atTurn = update()
+    expect(atTurn.leftTurnYield).toEqual(true)
+    expect(atTurn.hold).toEqual(true)
+
+    opposing.props.center_pos.x = -10 -- has passed the conflict point and cleared the intersection
+    local clear = update()
+    expect(clear.leftTurnYield).toEqual(nil)
+    expect(clear.hold).toEqual(false)
+  end)
+
+  it('does not apply left-turn yielding to a right turn or a vehicle arriving too late', function()
+    local m = load()
+    local props = {
+      id = 1, center_pos = {x = 0, y = 0, z = 0},
+      dir = {x = 1, y = 0, z = 0}, dir_right = {x = 0, y = -1, z = 0},
+      speed = 10, half_y = 2.2, half_z = 0.8,
+    }
+    local ctx = {scanVehicles = false, frontData = {[3] = {{other_veh_props = {
+      id = 2, center_pos = {x = 40, y = 0, z = 0},
+      dir = {x = -1, y = 0, z = 0}, speed = 1.4,
+      half_y = 2.2, half_z = 0.8,
+    }}}}}
+    expect(m._leftTurnConflict(ctx, props, {dir = 1, pos = {x = 10, y = 0}})).toEqual(nil)
+    expect(m._leftTurnConflict(ctx, props, {dir = -1, pos = {x = 10, y = 0}})).toEqual(nil)
+    expect(m._leftTurnConflict(ctx, props, {dir = -1, angle = 0.4, pos = {x = 10, y = 0}})).toEqual(nil)
+  end)
+end)
+
 describe('autopilotAssist traffic signals', function()
   it('maps controller states to decision kinds', function()
     local m = load()

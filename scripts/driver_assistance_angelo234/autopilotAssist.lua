@@ -968,6 +968,143 @@ local function adjacentLaneBlocked(ctx, dirSign, props)
   return false
 end
 
+-- Left turns cross the opposing through lane. BeamNG's traffic AI follows
+-- its route target but does not consistently yield to live opposing traffic,
+-- so supervise that conflict explicitly using the same GE vehicle records as
+-- the vision app. Only approaching, same-level vehicles whose predicted
+-- intersection occupancy overlaps ours are considered; crossing traffic and
+-- vehicles that have already cleared the turn point are ignored.
+local function leftTurnConflict(ctx, props, turn)
+  if not ctx or not props or not props.center_pos or not props.dir
+    or not props.dir_right or not turn or turn.dir ~= -1 or not turn.pos
+    or (isNum(turn.angle) and abs(turn.angle) < 0.55) then
+    return nil
+  end
+
+  local fx, fy = props.dir.x, props.dir.y
+  local rx, ry = props.dir_right.x, props.dir_right.y
+  local fl, rl = sqrt(fx * fx + fy * fy), sqrt(rx * rx + ry * ry)
+  if fl < 1e-6 or rl < 1e-6 then return nil end
+  fx, fy, rx, ry = fx / fl, fy / fl, rx / rl, ry / rl
+
+  local toTurnX = turn.pos.x - props.center_pos.x
+  local toTurnY = turn.pos.y - props.center_pos.y
+  local egoDistance = toTurnX * fx + toTurnY * fy
+  local egoLateral = toTurnX * rx + toTurnY * ry
+  if egoDistance < -2 or egoDistance > 150 or abs(egoLateral) > 18 then return nil end
+
+  local egoHalfLength = max(tonumber(props.half_y) or 2.2, 1.5)
+  local egoGroundZ = (props.center_pos.z or 0) - (tonumber(props.half_z) or 0.8)
+  local egoSpeed = max(0, tonumber(props.speed) or 0)
+  -- Use a cautious minimum approach speed when stopped. Otherwise a stopped
+  -- car would appear to have infinite time to reach the turn and miss a fast
+  -- opposing vehicle that arrives while we accelerate from rest.
+  local egoPlanSpeed = max(egoSpeed, 5)
+  local egoEntryTime = max(0, egoDistance - egoHalfLength - 3) / egoPlanSpeed
+  local egoOccupancy = clamp(3.0 + egoHalfLength / egoPlanSpeed, 3.5, 5.0)
+  local ownId = props.id
+  if ownId == nil and ctx.veh and ctx.veh.getID then
+    local ok, id = pcall(function() return ctx.veh:getID() end)
+    if ok then ownId = id end
+  end
+
+  local best = nil
+  local seen = {}
+  local function consider(otherProps, objectId)
+    if type(otherProps) ~= 'table' or not otherProps.center_pos or not otherProps.dir then return end
+    local id = otherProps.id or objectId
+    if id ~= nil and (id == ownId or seen[id]) then return end
+
+    local odx, ody = otherProps.dir.x, otherProps.dir.y
+    if not isNum(odx) or not isNum(ody) then return end
+    local otherHeadingLength = sqrt(odx * odx + ody * ody)
+    if otherHeadingLength < 1e-6 then return end
+    odx, ody = odx / otherHeadingLength, ody / otherHeadingLength
+    if fx * odx + fy * ody > -0.55 then return end
+
+    local relX = otherProps.center_pos.x - props.center_pos.x
+    local relY = otherProps.center_pos.y - props.center_pos.y
+    if abs(relX * rx + relY * ry) > 16 then return end
+    local otherHalfLength = max(tonumber(otherProps.half_y) or 2.2, 1.5)
+    local otherHalfHeight = tonumber(otherProps.half_z) or 0.8
+    local otherGroundZ = (otherProps.center_pos.z or 0) - otherHalfHeight
+    if abs(otherGroundZ - egoGroundZ) > 3 then return end
+
+    local otherToTurnX = turn.pos.x - otherProps.center_pos.x
+    local otherToTurnY = turn.pos.y - otherProps.center_pos.y
+    local otherDistance = otherToTurnX * odx + otherToTurnY * ody
+    local crossTrack = abs(otherToTurnX * ody - otherToTurnY * odx)
+    if crossTrack > 12 or otherDistance > 160
+      or otherDistance < -(otherHalfLength + 7) then return end
+    if id ~= nil then seen[id] = true end
+
+    local otherSpeed = tonumber(otherProps.speed)
+    if otherSpeed == nil and otherProps.velocity then
+      local vx, vy = tonumber(otherProps.velocity.x) or 0, tonumber(otherProps.velocity.y) or 0
+      otherSpeed = sqrt(vx * vx + vy * vy)
+    end
+    otherSpeed = max(0, otherSpeed or 0)
+    local blockedAtJunction = otherSpeed < 1.2
+      and otherDistance <= 34 and otherDistance >= -(otherHalfLength + 7)
+    local otherEntryTime = huge
+    local conflict = blockedAtJunction
+    if otherSpeed >= 1.2 then
+      otherEntryTime = max(0, otherDistance - otherHalfLength - 1.5) / max(otherSpeed, 2)
+      local otherOccupancy = (otherHalfLength * 2 + 4) / max(otherSpeed, 5) + 0.75
+      conflict = otherEntryTime <= egoEntryTime + egoOccupancy + 1.5
+        and otherEntryTime + otherOccupancy >= max(0, egoEntryTime - 1.5)
+    end
+
+    if conflict and (not best or otherEntryTime < best.otherEntryTime) then
+      best = {
+        vehicleId = id,
+        otherDistance = otherDistance,
+        otherEntryTime = otherEntryTime,
+        egoDistance = egoDistance,
+        egoEntryTime = egoEntryTime,
+      }
+    end
+  end
+
+  -- Sensor detections provide an inexpensive first source; scan the vehicle
+  -- manager as well so an opposing car outside the narrow forward beam cannot
+  -- disappear from the right-of-way decision.
+  local front = ctx.frontData
+  if type(front) == 'table' then
+    for _, slot in ipairs({2, 3}) do
+      local detections = front[slot]
+      if type(detections) == 'table' then
+        for _, detection in ipairs(detections) do
+          local otherProps = type(detection) == 'table' and detection.other_veh_props or nil
+          consider(otherProps, otherProps and otherProps.id)
+        end
+      end
+    end
+  end
+
+  if ctx.scanVehicles and type(extra_utils.getVehicleProperties) == 'function'
+    and type(extra_utils.isVehicleGhost) == 'function' then
+    local objects = rawget(_G, 'be')
+    if objects and type(objects.getObjectCount) == 'function' and type(objects.getObject) == 'function' then
+      local okCount, count = pcall(function() return objects:getObjectCount() end)
+      if okCount and type(count) == 'number' then
+        for i = 0, count - 1 do
+          local okObject, other = pcall(function() return objects:getObject(i) end)
+          local okId, id = pcall(function() return other and other:getID() end)
+          if okObject and other and okId and id ~= ownId then
+            local okProps, otherProps = pcall(extra_utils.getVehicleProperties, other)
+            if okProps and otherProps then
+              local okGhost, ghost = pcall(extra_utils.isVehicleGhost, other, otherProps)
+              if okGhost and not ghost then consider(otherProps, id) end
+            end
+          end
+        end
+      end
+    end
+  end
+  return best
+end
+
 -- ---------------------------------------------------------------------------
 -- Main update
 -- ---------------------------------------------------------------------------
@@ -1111,6 +1248,25 @@ function M.update(dt, ctx)
   end
   decision.turnDir = turnDir
   decision.turnDist = (turnDir ~= 0 and turn) and turn.dist or nil
+
+  -- Yield before crossing an opposing through lane on a left turn. Start a
+  -- comfortable braking profile early, then hold before the conflict point
+  -- until the opposing vehicle has cleared it.
+  if turnDir == -1 and turn then
+    local conflict = leftTurnConflict(ctx, props, turn)
+    if conflict then
+      decision.leftTurnYield = true
+      decision.leftTurnYieldVehicleId = conflict.vehicleId
+      decision.leftTurnYieldDistance = conflict.otherDistance
+      local halfLength = max(tonumber(props and props.half_y) or 2.2, 1.5)
+      local stopDistance = max(0, conflict.egoDistance - halfLength - 3)
+      local safeSpeed = sqrt(2 * 2.5 * stopDistance)
+      decision.speedCapMs = min(decision.speedCapMs, safeSpeed)
+      if conflict.egoDistance <= halfLength + 5 then
+        decision.hold = true
+      end
+    end
+  end
 
   -- Lane change (planned by the AI, reported via extension ctx): signal
   -- well in advance, and drive more cautiously while it is pending/active
@@ -1270,6 +1426,7 @@ M._findTurn = findTurn
 M._signalDecision = signalDecision
 M._signalStopActive = signalStopActive
 M._stoppedLeadAhead = stoppedLeadAhead
+M._leftTurnConflict = leftTurnConflict
 M._signalKindFromState = signalKindFromState
 M._routeAlignment = routeAlignment
 M._wrongWayStep = wrongWayStep

@@ -35,6 +35,49 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
       var vehicleRectTimer = null, lastVehicleRect = '', lastVehicleRectSentAt = 0;
       var statusPollInFlight = false, statusPollSeq = 0, statusPollTimeout = null;
       var lastMessageAt = 0;
+      var trafficRenderer = null, trafficRendererLoading = false, trafficRendererFailed = false;
+
+      function attachTrafficRenderer(factory) {
+        if (disposed || trafficRenderer || typeof factory !== 'function') return;
+        try {
+          trafficRenderer = factory({width: W, height: H, back: BACK,
+            focalLength: FOCAL, cameraHeight: CAMERA_HEIGHT, horizon: HORIZON});
+          trafficRendererFailed = !trafficRenderer || typeof trafficRenderer.render !== 'function';
+          if (trafficRendererFailed) trafficRenderer = null;
+        } catch (e) {
+          trafficRendererFailed = true;
+          if (window.console && window.console.warn) {
+            window.console.warn('Autopilot Vision could not create its 3D traffic renderer', e);
+          }
+        }
+      }
+      function ensureTrafficRenderer() {
+        if (disposed || trafficRenderer || trafficRendererLoading || trafficRendererFailed) return;
+        if (typeof window.ADASTrafficRendererFactory === 'function') {
+          attachTrafficRenderer(window.ADASTrafficRendererFactory);
+          return;
+        }
+        // Traffic models are software-projected from the local GLB into Canvas2D;
+        // do not gate them on WebGL, which BeamNG's embedded CEF may disable.
+        var moduleHost = document.head || document.documentElement;
+        if (!moduleHost || !document.createElement) return;
+        trafficRendererLoading = true;
+        var script = document.createElement('script');
+        script.type = 'module';
+        script.src = '/ui/modules/apps/autopilot_vision/traffic3d.js?v=canvas2d-1';
+        script.onload = function () {
+          trafficRendererLoading = false;
+          attachTrafficRenderer(window.ADASTrafficRendererFactory);
+        };
+        script.onerror = function () {
+          trafficRendererLoading = false;
+          trafficRendererFailed = true;
+          if (window.console && window.console.error) {
+            window.console.error('Autopilot Vision failed to load its local 3D traffic renderer');
+          }
+        };
+        moduleHost.appendChild(script);
+      }
 
       function valid(n) { return typeof n === 'number' && isFinite(n); }
       function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
@@ -395,60 +438,6 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         stripe(path, width * 0.5, guide, 0.045, false, zones);
       }
 
-      function convexHull(points) {
-        var sorted = points.filter(function (p) {
-          return p && valid(p.x) && valid(p.y);
-        }).map(function (p) { return {x: p.x, y: p.y}; });
-        sorted.sort(function (a, b) { return a.x === b.x ? a.y - b.y : a.x - b.x; });
-        if (sorted.length < 3) return sorted;
-        function cross(o, a, b) {
-          return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-        }
-        var lower = [], upper = [];
-        for (var i = 0; i < sorted.length; i++) {
-          while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], sorted[i]) <= 0) {
-            lower.pop();
-          }
-          lower.push(sorted[i]);
-        }
-        for (var j = sorted.length - 1; j >= 0; j--) {
-          while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], sorted[j]) <= 0) {
-            upper.pop();
-          }
-          upper.push(sorted[j]);
-        }
-        lower.pop(); upper.pop();
-        return lower.concat(upper);
-      }
-      function punchVehicleCutout(points, scale) {
-        var hull = convexHull(points);
-        if (hull.length < 3) return false;
-        var center = {x: 0, y: 0};
-        for (var i = 0; i < hull.length; i++) {
-          center.x += hull[i].x; center.y += hull[i].y;
-        }
-        center.x /= hull.length; center.y /= hull.length;
-        var margin = clamp(scale * 0.035, 1.2, 3.4);
-        for (var j = 0; j < hull.length; j++) {
-          var dx = hull[j].x - center.x, dy = hull[j].y - center.y;
-          var length = Math.sqrt(dx * dx + dy * dy) || 1;
-          hull[j].x += dx / length * margin;
-          hull[j].y += dy / length * margin;
-        }
-        ctx.save();
-        ctx.globalCompositeOperation = 'destination-out';
-        ctx.fillStyle = 'rgba(0,0,0,1)';
-        ctx.beginPath();
-        for (var k = 0; k < hull.length; k++) {
-          if (k === 0) ctx.moveTo(hull[k].x, hull[k].y);
-          else ctx.lineTo(hull[k].x, hull[k].y);
-        }
-        ctx.closePath(); ctx.fill();
-        ctx.lineJoin = 'round'; ctx.lineWidth = margin * 2;
-        ctx.strokeStyle = 'rgba(0,0,0,1)'; ctx.stroke();
-        ctx.restore();
-        return true;
-      }
       function imageReady(image) {
         return !!(image && image.complete && (image.naturalWidth || image.width) > 0
           && (image.naturalHeight || image.height) > 0);
@@ -522,7 +511,10 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         var drawWidth = clamp(B * anchor.s * 1.1, 28, W * 0.48);
         var drawHeight = drawWidth * sourceHeight / sourceWidth;
         var drawX = anchor.x - drawWidth * 0.5;
-        var drawY = anchor.y - drawHeight;
+        // Keep the complete transparent sprite inside the virtual canvas. The
+        // projected rear edge is otherwise a couple of pixels below H at the
+        // default ego dimensions, which becomes visible after responsive fit.
+        var drawY = Math.min(anchor.y - drawHeight, H - drawHeight - 6);
 
         ctx.save();
         ctx.globalAlpha = 1;
@@ -541,58 +533,31 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         if (tintedBody) ctx.drawImage(tintedBody, drawX, drawY, drawWidth, drawHeight);
         ctx.restore();
       }
-      function drawNativeTrafficVehicle(x, y, ang, length, width, height, groundZ) {
-        // Do not replace unavailable native meshes with geometric vehicle
-        // placeholders. Traffic meshes are shown only when the filtered
-        // vehicle-only RenderView is active.
-        if (state.vision_vehicle_layer_active !== true) return;
-        var L = clamp(Number(length) || 4.5, 2.3, 12);
-        var B = clamp(Number(width) || 1.9, 1.1, 3.2);
-        var Z = clamp(Number(height) || 1.55, 1.15, 3.2);
-        var fx = Math.sin(ang), fy = Math.cos(ang);
-        var rx = Math.cos(ang), ry = -Math.sin(ang);
-        groundZ = valid(groundZ) ? groundZ : 0;
-        function p(f, r, z) {
-          return point(x + f * fx + r * rx, y + f * fy + r * ry, groundZ + (z || 0));
+      function drawTrafficModels(carList) {
+        ensureTrafficRenderer();
+        if (!trafficRenderer || typeof trafficRenderer.render !== 'function') return;
+        var vehicles = [];
+        for (var i = 0; i < carList.length; i++) {
+          var v = carList[i];
+          vehicles.push({id: v.id, x: v.x, y: v.y, z: v.groundZ, angle: v.angle,
+            len: v.car.len, wid: v.car.wid, hei: v.car.hei,
+            speed: v.car.speed, lights: v.car.lights, brake: v.car.brake,
+            reverse: v.car.reverse});
         }
-        var center = point(x, y, groundZ);
-        if (!center || center.x < -120 || center.x > W + 120
-          || center.y < -100 || center.y > H + 130) return;
-
-        var half = B * 0.5, bodyH = Math.min(0.78, Z * 0.54);
-        var rear = -L * 0.5, front = L * 0.5;
-        var footprint = [
-          [front * 0.96, 0], [front * 0.78, half * 0.66], [front * 0.46, half],
-          [rear * 0.48, half], [rear * 0.88, half * 0.70], [rear, 0],
-          [rear * 0.88, -half * 0.70], [rear * 0.48, -half],
-          [front * 0.46, -half], [front * 0.78, -half * 0.66]
-        ];
-        var ground = [], body = [];
-        for (var i = 0; i < footprint.length; i++) {
-          ground.push(p(footprint[i][0], footprint[i][1], 0.06));
-          body.push(p(footprint[i][0], footprint[i][1], bodyH));
-        }
-        if (!ground[0] || !ground[5] || !body[0] || !body[5]) return;
-
-        var maskCabRear = -L * 0.29, maskCabFront = L * 0.22;
-        var maskRoofRear = -L * 0.19, maskRoofFront = L * 0.13;
-        var maskRoofH = Math.min(Z * 0.94, bodyH + 0.92);
-        var maskCabHalf = B * 0.405, maskRoofHalf = B * 0.34;
-        var maskPoints = ground.concat(body);
-        maskPoints.push(
-          p(maskCabFront, -maskCabHalf, bodyH), p(maskCabFront, maskCabHalf, bodyH),
-          p(maskCabRear, -maskCabHalf, bodyH), p(maskCabRear, maskCabHalf, bodyH),
-          p(maskRoofFront, -maskRoofHalf, maskRoofH), p(maskRoofFront, maskRoofHalf, maskRoofH),
-          p(maskRoofRear, -maskRoofHalf, maskRoofH), p(maskRoofRear, maskRoofHalf, maskRoofH)
-        );
-        for (var axle = -1; axle <= 1; axle += 2) {
-          for (var side = -1; side <= 1; side += 2) {
-            maskPoints.push(p(axle * L * 0.30, side * (half + 0.08), 0.28));
+        try {
+          if (trafficRenderer.render(vehicles, view.dpr) && trafficRenderer.canvas) {
+            ctx.save();
+            ctx.globalAlpha = 1;
+            ctx.globalCompositeOperation = 'source-over';
+            ctx.drawImage(trafficRenderer.canvas, 0, 0, W, H);
+            ctx.restore();
+          }
+        } catch (e) {
+          if (window.console && window.console.error) {
+            window.console.error('Autopilot Vision 3D traffic frame failed', e);
           }
         }
-        punchVehicleCutout(maskPoints, center.s);
       }
-
       function trafficLightState(light) {
         var name = String(light && light.state || '').toLowerCase();
         if (name.indexOf('red') >= 0) return 'red';
@@ -849,11 +814,9 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
       function drawFrame(now) {
         if (view.width < 32 || view.height < 32) return;
         var pose = displayPose(now);
-        var scale = Math.max(view.width / W, view.height / H);
-        // With an unusually wide/short app, keep the entire vehicle in view.
-        if (view.width / view.height > 1.9 || view.width / view.height < 1.3) {
-          scale = Math.min(view.width / W, view.height / H);
-        }
+        // Always contain the 16:9 scene so roads and vehicle silhouettes share
+        // the same projection without responsive cropping.
+        var scale = Math.min(view.width / W, view.height / H);
         ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
         ctx.fillStyle = '#131416';
         ctx.fillRect(0, 0, view.width, view.height);
@@ -907,19 +870,17 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
             ? old.z + (car.z - old.z) * t : car.z;
           var lc = local({x: wx, y: wy}, pose);
           if (lc.y < -10 || lc.y > 125 || Math.abs(lc.x) > 45) continue;
+          var vehicleGroundZ = valid(wz)
+            ? wz - (Number(car.hei) || 1.5) * 0.5 - (pose.gz || 0) : 0;
+          if (!roadLevelMatches(vehicleGroundZ, lc.x, lc.y, reference)) continue;
           var hfx = car.fx, hfy = car.fy;
           var angle = Math.atan2(hfx * pose.rx + hfy * pose.ry,
             hfx * pose.fx + hfy * pose.fy);
-          carList.push({x: lc.x, y: lc.y, z: wz, angle: angle, car: car});
+          carList.push({id: id, x: lc.x, y: lc.y, z: wz, groundZ: vehicleGroundZ,
+            angle: angle, car: car});
         }
         carList.sort(function(a, b) { return b.y - a.y; });
-        for (var vi = 0; vi < carList.length; vi++) {
-          var v = carList[vi];
-          var vehicleGroundZ = valid(v.z)
-            ? v.z - (Number(v.car.hei) || 1.5) * 0.5 - (pose.gz || 0) : 0;
-          drawNativeTrafficVehicle(v.x, v.y, v.angle, v.car.len, v.car.wid,
-            v.car.hei, vehicleGroundZ);
-        }
+        drawTrafficModels(carList);
         // This explicit flag comes from the canonical lights_state mode;
         // stale low/high-beam or brake-light values must not latch the layer.
         var egoRearLightsOn = isElectricsActive(state.ego_lights_on);
@@ -970,6 +931,10 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
             x + ',' + y + ',' + width + ',' + height + ')');
         } catch (e) { /* the extension may still be loading */ }
       }
+      function syncSizeAndVehicleView() {
+        syncSize();
+        syncVehicleRenderRect();
+      }
       function renderLoop(now) {
         if (disposed) return;
         if (now - lastDraw > 32) {
@@ -1009,7 +974,7 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
                 pose.rx * (valid(v.hl) ? v.hl : 0),
               fy: pose.fy * (valid(v.heading) ? v.heading : 1) +
                 pose.ry * (valid(v.hl) ? v.hl : 0),
-              len: v.len, wid: v.wid, hei: v.hei, color: v.color,
+              len: v.len, wid: v.wid, hei: v.hei, speed: v.speed,
               lights: !!v.lights, brake: !!v.brake, reverse: !!v.reverse
             };
           }
@@ -1018,8 +983,6 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         canvas.title = 'ADAS+ Autopilot Vision: ' + (roadData.count || 0) +
           ' nearby roads / ' + (roadData.total || data.autopilot_roads_total || 0) + ' map links' +
           (valid(data.speed) ? ' / ' + Math.round(data.speed) + ' km/h' : '') +
-          (data.vision_vehicle_layer_active === true ? ' / native traffic vehicle meshes'
-            : data.vision_vehicle_layer_reason ? ' / native traffic rendering unavailable: ' + data.vision_vehicle_layer_reason : '') +
           (roadData.error || data.autopilot_roads_error
             ? ' (' + (roadData.error || data.autopilot_roads_error) + ')' : '');
         return true;
@@ -1100,13 +1063,12 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         });
       }
       if (window.ResizeObserver) {
-        resizeObserver = new window.ResizeObserver(syncSize);
+        resizeObserver = new window.ResizeObserver(syncSizeAndVehicleView);
         resizeObserver.observe(canvas);
       }
-      window.addEventListener('resize', syncSize);
-      window.addEventListener('resize', syncVehicleRenderRect);
-      syncSize();
-      syncVehicleRenderRect();
+      window.addEventListener('resize', syncSizeAndVehicleView);
+      syncSizeAndVehicleView();
+      ensureTrafficRenderer();
       vehicleRectTimer = setInterval(syncVehicleRenderRect, 250);
       raf = window.requestAnimationFrame(renderLoop);
       probeTimer = setTimeout(probe, 200);
@@ -1122,8 +1084,10 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         if (raf) window.cancelAnimationFrame(raf);
         if (resizeObserver) resizeObserver.disconnect();
         if (typeof unbind === 'function') unbind();
-        window.removeEventListener('resize', syncSize);
-        window.removeEventListener('resize', syncVehicleRenderRect);
+        window.removeEventListener('resize', syncSizeAndVehicleView);
+        if (trafficRenderer && typeof trafficRenderer.dispose === 'function') {
+          try { trafficRenderer.dispose(); } catch (e) { /* renderer may already be disposed */ }
+        }
         try {
           bngApi.engineLua('extensions.driver_assistance_angelo234.setAutopilotVisionViewRect(0,0,0,0)');
         } catch (e) { /* game instance may already be stopping */ }

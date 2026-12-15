@@ -38,6 +38,33 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         return { x: pose.x + pose.rx * rel.x + pose.fx * rel.y,
           y: pose.y + pose.ry * rel.x + pose.fy * rel.y };
       }
+      function samplePath(points, x, y) {
+        if (!points || points.length === 0) return null;
+        var best = null;
+        for (var i = 1; i < points.length; i++) {
+          var a = points[i - 1], b = points[i];
+          var dx = b.x - a.x, dy = b.y - a.y;
+          var lenSq = dx * dx + dy * dy;
+          var t = lenSq > 1e-8 ? clamp(((x - a.x) * dx + (y - a.y) * dy) / lenSq, 0, 1) : 0;
+          var px = a.x + dx * t, py = a.y + dy * t;
+          var ox = x - px, oy = y - py, distanceSq = ox * ox + oy * oy;
+          if (!best || distanceSq < best.distanceSq) {
+            best = {z: (a.z || 0) + ((b.z || 0) - (a.z || 0)) * t,
+              distance: Math.sqrt(distanceSq), distanceSq: distanceSq};
+          }
+        }
+        if (best) return best;
+        var first = points[0], fx = x - first.x, fy = y - first.y;
+        return {z: first.z || 0, distance: Math.sqrt(fx * fx + fy * fy)};
+      }
+      function roadLevelMatches(z, x, y, reference) {
+        var sample = samplePath(reference, x, y);
+        if (sample && sample.distance <= 35) {
+          return Math.abs(z - sample.z) <= 3 + Math.min(1.5, sample.distance * 0.05);
+        }
+        var distance = Math.sqrt(x * x + y * y);
+        return Math.abs(z) <= 3.5 + Math.min(4.5, distance * 0.025);
+      }
       function normalizedPose(p) {
         if (!p || !valid(p.x) || !valid(p.y) || !valid(p.fx) || !valid(p.fy)) return null;
         var len = Math.sqrt(p.fx * p.fx + p.fy * p.fy) || 1;
@@ -800,6 +827,7 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         var laneModel = pathLocal(state.vision_lane_world, pose);
         var lane = laneModel;
         var route = pathLocal(state.vision_route_world, pose);
+        var reference = route.length > 1 ? route : laneModel;
         if (lane.length < 2) lane = route;
         if (lane.length < 2) lane = nearestRoadPath(prepared);
         var zones = intersectionZones(prepared, lane);
@@ -822,19 +850,21 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
             ? old.z + (car.z - old.z) * t : car.z;
           var lc = local({x: wx, y: wy}, pose);
           if (lc.y < -10 || lc.y > 125 || Math.abs(lc.x) > 45) continue;
+          var vehicleGroundZ = valid(wz)
+            ? wz - (Number(car.hei) || 1.5) * 0.5 - (pose.gz || 0) : 0;
+          if (!roadLevelMatches(vehicleGroundZ, lc.x, lc.y, reference)) continue;
           var hfx = car.fx, hfy = car.fy;
           var angle = Math.atan2(hfx * pose.rx + hfy * pose.ry,
             hfx * pose.fx + hfy * pose.fy);
-          carList.push({x: lc.x, y: lc.y, z: wz, angle: angle, car: car});
+          carList.push({x: lc.x, y: lc.y, z: wz, groundZ: vehicleGroundZ,
+            angle: angle, car: car});
         }
         carList.sort(function(a, b) { return b.y - a.y; });
         for (var vi = 0; vi < carList.length; vi++) {
           var v = carList[vi];
-          var vehicleGroundZ = valid(v.z)
-            ? v.z - (Number(v.car.hei) || 1.5) * 0.5 - (pose.gz || 0) : 0;
           drawVehicle(v.x, v.y, v.angle, v.car.len, v.car.wid,
-            v.car.hei, v.car.color, {on: v.car.lights, brake: v.car.brake,
-              reverse: v.car.reverse}, false, vehicleGroundZ, false);
+            v.car.hei, {r: 255, g: 255, b: 255}, {on: v.car.lights, brake: v.car.brake,
+              reverse: v.car.reverse}, false, v.groundZ, false);
         }
         var egoLightState = Number(state.ego_lights) || 0;
         var egoLowBeam = Number(state.ego_lowbeam) > 0 || egoLightState === 1;

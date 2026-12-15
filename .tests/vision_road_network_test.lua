@@ -75,4 +75,31 @@ describe('Autopilot Vision minimap road graph', function()
     expect(network.matchesPath({x = 10, y = 1, z = 0}, {x = 1, y = 0}, route, pose)).toEqual(false)
     expect(network.matchesPath(position, {x = -1, y = 0}, route, pose)).toEqual(false)
   end)
+
+  it('matches vehicle ground height without rejecting same-level crossing traffic', function()
+    local network = load()
+    local bridge = {{x = -20, y = 0, z = 8}, {x = 20, y = 0, z = 8}}
+    local pose = {x = 0, y = 0, gz = 8, fx = 1, fy = 0}
+
+    expect(network.matchesVehicleRoadLevel({
+      center_pos = {x = 8, y = 1, z = 8.8}, half_z = 0.8,
+      dir = {x = 0, y = 1, z = 0},
+    }, bridge, pose)).toEqual(true)
+    expect(network.matchesVehicleRoadLevel({
+      center_pos = {x = 8, y = 1, z = 0.8}, half_z = 0.8,
+      dir = {x = 0, y = 1, z = 0},
+    }, bridge, pose)).toEqual(false)
+  end)
+
+  it('uses the ego road plane when no route or lane reference is available', function()
+    local network = load()
+    local pose = {x = 0, y = 0, gz = 8}
+
+    expect(network.matchesVehicleRoadLevel({
+      center_pos = {x = 25, y = 0, z = 8.8}, half_z = 0.8,
+    }, nil, pose)).toEqual(true)
+    expect(network.matchesVehicleRoadLevel({
+      center_pos = {x = 25, y = 0, z = 0.8}, half_z = 0.8,
+    }, nil, pose)).toEqual(false)
+  end)
 end)
