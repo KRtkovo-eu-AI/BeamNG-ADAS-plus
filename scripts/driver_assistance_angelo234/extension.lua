@@ -1537,6 +1537,7 @@ if electrics then electrics.values.throttleOverride = 0; electrics.values.brakeO
   -- traffic target, exactly like the nudge escape above. The assist marks
   -- routeDone once stopped there, which disengages above on a later pass.
   if decision and decision.pullOver and decision.pullOverPoint
+    and not decision.signalStopActive and not decision.hold
     and not decision.wrongWay and (decision.alignment == nil or decision.alignment > -0.2) then
     local pp = decision.pullOverPoint
     veh:queueLuaCommand(string.format(

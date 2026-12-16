@@ -195,6 +195,34 @@ describe('autopilotAssist left-turn right-of-way', function()
     expect(m._leftTurnConflict(ctx, props, {dir = -1, pos = {x = 10, y = 0}})).toEqual(nil)
     expect(m._leftTurnConflict(ctx, props, {dir = -1, angle = 0.4, pos = {x = 10, y = 0}})).toEqual(nil)
   end)
+
+  it('does not yield to stationary opposing vehicles outside the conflict zone', function()
+    local m = load()
+    local props = {
+      id = 1, center_pos = {x = 0, y = 0, z = 0},
+      dir = {x = 1, y = 0, z = 0}, dir_right = {x = 0, y = -1, z = 0},
+      speed = 10, half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local turn = {dir = -1, pos = {x = 20, y = 0}}
+    local function conflictAt(x, y, speed)
+      local ctx = {scanVehicles = false, frontData = {[3] = {{other_veh_props = {
+        id = 2, center_pos = {x = x, y = y, z = 0},
+        dir = {x = -1, y = 0, z = 0}, speed = speed,
+        half_x = 0.9, half_y = 2.2, half_z = 0.8,
+      }}}}}
+      return m._leftTurnConflict(ctx, props, turn)
+    end
+    -- stopped queue 25 m before the turn point: nobody to yield to here
+    expect(conflictAt(45, 0, 0)).toEqual(nil)
+    -- stopped in an offset (merge) lane at the turn point's longitude
+    expect(conflictAt(24, 5.4, 0)).toEqual(nil)
+    -- already past the conflict point at speed
+    expect(conflictAt(14, 0, 12)).toEqual(nil)
+    -- stopped vehicle physically occupying the conflict zone still blocks
+    local blocked = conflictAt(24, 0, 0)
+    expect(blocked ~= nil).toEqual(true)
+    expect(blocked.vehicleId).toEqual(2)
+  end)
 end)
 
 describe('autopilotAssist traffic signals', function()
@@ -263,6 +291,40 @@ describe('autopilotAssist traffic signals', function()
     expect(dec.kind).toEqual('stop')
     expect(dec.stopDist).toEqual(25)
     expect(dec.state).toEqual('redTrafficLight')
+  end)
+
+  it('keeps braking for a stop sign latched across junction segment dropout', function()
+    local instance = {
+      getVehPlacement = function() return { dot = 1, dist = 25, relDist = -25 } end,
+      getState = function() return 'basicStop' end,
+    }
+    local world = {
+      roadN1 = 'roadA', roadN2 = 'roadB',
+      trafficSignals = {
+        getData = function() return { active = true } end,
+        getMapNodeSignals = function()
+          return { roadA = { roadB = { { instance = 'stop1', action = 3, state = 'basicStop', pos = { x = 25, y = 0 } } } } }
+        end,
+        getSignalByName = function() return instance end,
+      },
+    }
+    local m = load(world)
+    local veh = { getID = function() return 7 end }
+    local props = { center_pos = { x = 0, y = 0 }, dir = { x = 1, y = 0 }, speed = 8 }
+    local first = m._checkSignal(veh, props)
+    expect(first.kind).toEqual('briefStop')
+    expect(first.stopDist).toEqual(25)
+    -- inside the junction area the closest-road lookup switches to the
+    -- crossing segment and the stop-sign entry disappears; the latched
+    -- briefStop must keep braking to a hold at the stop line
+    world.roadN1 = 'crossing'
+    world.roadN2 = 'other'
+    local nearProps = { center_pos = { x = 20, y = 0 }, dir = { x = 1, y = 0 }, speed = 5 }
+    local second = m._checkSignal(veh, nearProps)
+    expect(second ~= nil).toEqual(true)
+    expect(second.kind).toEqual('briefStop')
+    expect(second.latched).toEqual(true)
+    expect(second.hold).toEqual(true)
   end)
 
   it('ignores a red light on the other vertical road level', function()

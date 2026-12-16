@@ -777,7 +777,8 @@ local function checkSignal(veh, props, route)
 
   local activeStopKind = refreshCachedSignal(S.activeStop)
   refreshCachedSignal(S.lastSignal)
-  if S.activeStop and activeStopKind and activeStopKind ~= 'stop' then
+  if S.activeStop and activeStopKind and activeStopKind ~= 'stop'
+    and activeStopKind ~= 'briefStop' then
     S.activeStop = nil
   end
 
@@ -900,12 +901,16 @@ local function checkSignal(veh, props, route)
                   instance = entry.instance, state = stateName, pos = posCopy, stopDist = stopDist,
                 })
               elseif relDist < 5 or (kind == 'go' and relDist < 12) then
-                if kind == 'stop' then
+                if kind == 'stop' or kind == 'briefStop' then
+                  -- Latch stop lines (red AND stop signs) so braking does not
+                  -- drop out when the closest-road lookup switches to the
+                  -- crossing segment inside the junction area.
                   S.activeStop = {
                     instance = entry.instance,
                     pos = posCopy,
                     state = stateName,
                     action = entry.action,
+                    kind = kind,
                   }
                 elseif S.activeStop and S.activeStop.instance == entry.instance then
                   S.activeStop = nil
@@ -971,7 +976,7 @@ local function checkSignal(veh, props, route)
   end
 
   if best == nil and S.activeStop then
-    local dec = synthetic(S.activeStop, 'stop')
+    local dec = synthetic(S.activeStop, S.activeStop.kind or 'stop')
     if dec then
       best = dec
     else
@@ -1047,7 +1052,11 @@ end
 -- so supervise that conflict explicitly using the same GE vehicle records as
 -- the vision app. Only approaching, same-level vehicles whose predicted
 -- intersection occupancy overlaps ours are considered; crossing traffic and
--- vehicles that have already cleared the turn point are ignored.
+-- vehicles that have already cleared the turn point are ignored. Stationary
+-- opposing vehicles only block when they physically occupy the conflict
+-- zone: a queue stopped upstream or a vehicle waiting in an offset
+-- merge/acceleration lane is not traffic to yield to here (ego would
+-- otherwise stop before the merge lane and wait indefinitely).
 local function leftTurnConflict(ctx, props, turn)
   if not ctx or not props or not props.center_pos or not props.dir
     or not props.dir_right or not turn or turn.dir ~= -1 or not turn.pos
@@ -1068,6 +1077,7 @@ local function leftTurnConflict(ctx, props, turn)
   if egoDistance < -2 or egoDistance > 150 or abs(egoLateral) > 18 then return nil end
 
   local egoHalfLength = max(tonumber(props.half_y) or 2.2, 1.5)
+  local egoHalfWidth = tonumber(props.half_x) or 0.9
   local egoGroundZ = (props.center_pos.z or 0) - (tonumber(props.half_z) or 0.8)
   local egoSpeed = max(0, tonumber(props.speed) or 0)
   -- Use a cautious minimum approach speed when stopped. Otherwise a stopped
@@ -1109,7 +1119,7 @@ local function leftTurnConflict(ctx, props, turn)
     local otherDistance = otherToTurnX * odx + otherToTurnY * ody
     local crossTrack = abs(otherToTurnX * ody - otherToTurnY * odx)
     if crossTrack > 12 or otherDistance > 160
-      or otherDistance < -(otherHalfLength + 7) then return end
+      or otherDistance < -(otherHalfLength + 3) then return end
     if id ~= nil then seen[id] = true end
 
     local otherSpeed = tonumber(otherProps.speed)
@@ -1118,8 +1128,11 @@ local function leftTurnConflict(ctx, props, turn)
       otherSpeed = sqrt(vx * vx + vy * vy)
     end
     otherSpeed = max(0, otherSpeed or 0)
+    local otherHalfWidth = tonumber(otherProps.half_x) or 0.9
     local blockedAtJunction = otherSpeed < 1.2
-      and otherDistance <= 34 and otherDistance >= -(otherHalfLength + 7)
+      and otherDistance <= otherHalfLength + 8
+      and otherDistance >= -(otherHalfLength + 2)
+      and crossTrack <= max(3.0, egoHalfWidth + otherHalfWidth + 1.2)
     local otherEntryTime = huge
     local conflict = blockedAtJunction
     if otherSpeed >= 1.2 then
@@ -1255,7 +1268,7 @@ function M.update(dt, ctx)
     elseif signal.kind == 'briefStop' then
       local latch = S.briefStops[signal.instance] or {}
       S.briefStops[signal.instance] = latch
-      if signal.stopDist <= 3.5 and speed < 0.5 then
+      if signal.stopDist <= 5.5 and speed < 0.5 then
         latch.holdTimer = (latch.holdTimer or 0) + stepDt
         if latch.holdTimer >= 1.2 then latch.done = true end
       end
