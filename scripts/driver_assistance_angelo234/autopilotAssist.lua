@@ -200,18 +200,60 @@ local function routeAlignment(headingX, headingY, egoX, egoY, points, cum, ahead
   return (dx / dl) * (headingX / hl) + (dy / dl) * (headingY / hl)
 end
 
--- Speed cap while a lane change is planned/active (pure): modest slowing
--- for a normal lane change, much slower when the target lane is occupied
--- alongside (slowing also postpones the AI's lane-change commit point,
--- which is speed-dependent, until the lane is clearer).
+-- Speed cap while a lane change is planned/active (pure). When the target
+-- lane is clear alongside there is deliberately NO cap: the previous
+-- 11 m/s cap shrank BeamNG AI's speed-dependent lane-change commit point
+-- (it commits at roughly 0.7*v^2 metres before the lane-change node), so
+-- capping the speed actually postponed the lane change and made it abrupt.
+-- When the target lane is occupied alongside, slow down progressively to
+-- let the blocking vehicle clear before committing to the lane change.
 local function laneChangeCap(dist, blocked)
   if blocked then
     if dist == nil or dist < 60 then return 2.5 end
     if dist < 130 then return 5.0 end
     return nil
   end
-  if dist ~= nil and dist < 130 then return 11.0 end
   return nil
+end
+
+-- Planned lane-change timing (pure), speed in m/s, dist in metres to the
+-- lane-change node reported by the AI's route plan:
+--  * maneuverDist: start the lateral lane change no later than this far
+--    before the node (roughly a 6 s window at speed, at least 70 m in town
+--    so the change is well underway before a divergence/merge, not started
+--    at the last moment);
+--  * signalDist: turn the indicator on this far before the node, i.e. at
+--    least ~3 s of visible signalling before the lateral movement starts.
+-- The extension may ask the vehicle AI to commit its planned lane change
+-- once the car is within maneuverDist, the signal has been on for the
+-- lead time, and the target lane is clear (see laneChangeTiming).
+local function laneChangeManeuverDist(speed)
+  local s = max(speed or 0, 0)
+  return clamp(40 + s * 6.0, 70, 300)
+end
+
+local function laneChangeSignalDist(speed)
+  local s = max(speed or 0, 0)
+  return laneChangeManeuverDist(s) + clamp(s * 3.0, 25, 90)
+end
+
+-- signalAgeSec: how long the indicator for THIS lane change has already
+-- been on (tracked by the caller). Returns {signal, earlyCommit,
+-- maneuverDist, signalDist}. A lane change whose distance is not known yet
+-- (path length not computed by the AI yet) neither signals nor commits
+-- early, unless the AI has already committed it.
+local function laneChangeTiming(speed, dist, blocked, committed, signalAgeSec)
+  local maneuverDist = laneChangeManeuverDist(speed)
+  local signalDist = laneChangeSignalDist(speed)
+  local signal = committed and true or (dist ~= nil and dist <= signalDist)
+  local earlyCommit = (not committed) and (not blocked) and dist ~= nil
+    and dist <= maneuverDist and (signalAgeSec or 0) >= 2.0
+  return {
+    signal = signal and true or false,
+    earlyCommit = earlyCommit and true or false,
+    maneuverDist = maneuverDist,
+    signalDist = signalDist,
+  }
 end
 
 -- Wrong-way watchdog step (pure): accumulate while clearly facing against
@@ -409,10 +451,6 @@ local function stoppedLeadAhead(ctx, props)
   return best
 end
 
-local function laneChangeSignalOwnedByAI(laneChange)
-  return type(laneChange) == 'table' and laneChangeDir(laneChange.side) ~= nil
-end
-
 -- ---------------------------------------------------------------------------
 -- Runtime state
 -- ---------------------------------------------------------------------------
@@ -433,6 +471,7 @@ local S = {
   wrongWayTimer = 0,
   finalApproach = false,
   exactTarget = nil,    -- {x,y,z} numbers, captured while a route exists
+  laneChangeSignal = nil, -- {key, dir, since} indicator lead-time tracking for the pending lane change
   decision = nil,
 }
 M._state = S
@@ -497,6 +536,7 @@ local function resetEffects(veh)
   S.stuck = nil
   S.reachedTimer = 0
   S.finalApproach = false
+  S.laneChangeSignal = nil
   if S.weatherLabel ~= nil then
     S.weatherLabel = nil
     if veh then
@@ -1268,30 +1308,71 @@ function M.update(dt, ctx)
     end
   end
 
-  -- Lane change (planned by the AI, reported via extension ctx): signal
-  -- well in advance, and drive more cautiously while it is pending/active
-  -- -- slower still when the target lane is occupied alongside.
+  -- Lane change (planned by the AI, reported via extension ctx): Autopilot
+  -- owns the indicator here. Signal well before the lateral movement starts
+  -- (laneChangeTiming), keep/repair the signal while the manoeuvre runs,
+  -- and ask the extension to commit the AI's planned lane change early --
+  -- once the indicator lead time has elapsed and the target lane is clear
+  -- alongside -- instead of waiting for BeamNG AI's own late commit point.
   local finalBlinkerDir = turnDir
-  local aiLaneChangeSignal = laneChangeSignalOwnedByAI(ctx.laneChange)
-  if aiLaneChangeSignal then
-    local lcDir = laneChangeDir(ctx.laneChange.side)
+  local lcDir = laneChangeDir(ctx.laneChange and ctx.laneChange.side)
+  if lcDir then
     local lcDist = ctx.laneChange.dist
+    local lcCommitted = ctx.laneChange.commit and true or false
     local blocked = adjacentLaneBlocked(ctx, lcDir, props)
-    decision.laneChange = { dir = lcDir, dist = lcDist, blocked = blocked }
+    -- Stable identity for this planned lane change (the alternate node
+    -- survives the AI's path-index shifts during its path cleanup).
+    local lcKey = tostring(lcDir) .. '|' .. tostring(ctx.laneChange.alternate or '')
+    local signalAge = 0
+    if S.laneChangeSignal and S.laneChangeSignal.key == lcKey then
+      signalAge = os.clock() - S.laneChangeSignal.since
+    end
+    local timing = laneChangeTiming(speed, lcDist, blocked, lcCommitted, signalAge)
+    if lcCommitted then
+      -- Manoeuvre already running: its indicator wins over a turn signal.
+      finalBlinkerDir = lcDir
+    elseif timing.signal
+      and (finalBlinkerDir == 0 or lcDir == turnDir
+        or (lcDist ~= nil and lcDist < (decision.turnDist or huge))) then
+      finalBlinkerDir = lcDir
+    end
+    -- Track how long this lane change's indicator has actually been on;
+    -- the lead time must elapse before we ask the AI to move over.
+    if finalBlinkerDir == lcDir and timing.signal then
+      if not S.laneChangeSignal or S.laneChangeSignal.key ~= lcKey then
+        S.laneChangeSignal = { key = lcKey, dir = lcDir, since = os.clock() }
+      end
+    else
+      S.laneChangeSignal = nil
+    end
+    if S.laneChangeSignal and S.laneChangeSignal.key == lcKey then
+      signalAge = os.clock() - S.laneChangeSignal.since
+    else
+      signalAge = 0
+    end
+    timing = laneChangeTiming(speed, lcDist, blocked, lcCommitted, signalAge)
+    local earlyCommit = timing.earlyCommit
+      and not decision.hold and not decision.signalStopActive
+      -- A nearer opposite turn takes precedence; do not move over into a
+      -- lane change that only becomes relevant after that turn.
+      and not (turnDir ~= 0 and turnDir ~= lcDir and decision.turnDist ~= nil
+        and lcDist ~= nil and decision.turnDist < lcDist)
+    decision.laneChange = {
+      dir = lcDir, dist = lcDist, blocked = blocked, commit = lcCommitted,
+      signal = timing.signal, earlyCommit = earlyCommit and true or false,
+      alternate = ctx.laneChange.alternate, pathIdx = ctx.laneChange.pathIdx,
+    }
     local cap = laneChangeCap(lcDist, blocked)
     if cap then decision.speedCapMs = min(decision.speedCapMs, cap) end
-    local lcActDist = clamp(30 + speed * 3.0, 40, 110)
-    if lcDist == nil or lcDist <= lcActDist then
-      if finalBlinkerDir == 0 or (lcDist or 0) < (decision.turnDist or huge) then
-        finalBlinkerDir = lcDir
-      end
-    end
+  else
+    S.laneChangeSignal = nil
   end
   decision.blinker = finalBlinkerDir
-  -- The base BeamNG AI already signals its route turns and lane changes.
-  -- During a planned lane change, leave its signal untouched instead of
-  -- correcting it from a possibly stale GE-side route snapshot.
-  if veh and not aiLaneChangeSignal then applyBlinker(veh, finalBlinkerDir, ctx.ev) end
+  -- Always drive the indicator from here, including during a planned lane
+  -- change: applyBlinker only sends on a real mismatch, so it pre-signals
+  -- before the AI starts moving over and repairs the lamp if the AI's
+  -- auto-cancel toggles it off mid-manoeuvre. (Hazards are left alone.)
+  if veh then applyBlinker(veh, finalBlinkerDir, ctx.ev) end
 
   -- Route done at the last waypoint ----------------------------------------
   -- Autopilot finishes at the final named waypoint of the navigation route
@@ -1410,6 +1491,7 @@ function M.reset()
   S.reachedTimer = 0
   S.wrongWayTimer = 0
   S.finalApproach = false
+  S.laneChangeSignal = nil
   S.exactTarget = nil
   S.decision = nil
 end
@@ -1438,6 +1520,8 @@ M._stuckPhaseFor = stuckPhaseFor
 M._rampSpeed = rampSpeed
 M._lcCorrectionFor = lcCorrectionFor
 M._laneChangeDir = laneChangeDir
-M._laneChangeSignalOwnedByAI = laneChangeSignalOwnedByAI
+M._laneChangeManeuverDist = laneChangeManeuverDist
+M._laneChangeSignalDist = laneChangeSignalDist
+M._laneChangeTiming = laneChangeTiming
 
 return M

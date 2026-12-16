@@ -720,6 +720,7 @@ local autopilot_enable_template = [[
       ai.setAvoidCars('on')
       ai.driveUsingPath{wpTargetList = %s, driveInLane = 'on', avoidCars = 'on', routeSpeedMode = 'legal'}
     end
+    autopilotEarlyLaneChangeAngelo234 = true
     if input and input.setAllowedInputSource then
       input.setAllowedInputSource('steering', 'ai', true)
       input.setAllowedInputSource('steering', 'local', false)
@@ -745,6 +746,7 @@ local autopilot_retarget_template = [[
 local autopilot_disable_command = [[
     local prevEnableElectrics = autopilotPrevEnableElectrics
     autopilotPrevEnableElectrics = nil
+    autopilotEarlyLaneChangeAngelo234 = nil
     if ai then
       if ai.setParameters and prevEnableElectrics ~= nil then
         ai.setParameters({enableElectrics = prevEnableElectrics and true or false})
@@ -981,8 +983,11 @@ end
 -- avoid new chunk locals (200-local limit).
 -- Vehicle-Lua dump of the AI's next planned lane change (same currentRoute
 -- upvalue trick as lane centering's route dump). Result arrives via
--- M.receiveAutopilotLaneChange below.
-autopilot_state.lanechange_request_command = [[
+-- M.receiveAutopilotLaneChange below. The shared snippet resolves the AI's
+-- currentRoute table in the vehicle Lua VM for both the periodic dump and
+-- the early-commit command (Autopilot only: gated by the
+-- autopilotEarlyLaneChangeAngelo234 flag set in the enable template).
+autopilot_state.lanechange_route_dump_snippet = [[
   local routeData = nil
   if ai and ai.dumpCurrentRoute and type(debug) == 'table' and type(debug.getupvalue) == 'function' then
     local idx = 1
@@ -993,6 +998,8 @@ autopilot_state.lanechange_request_command = [[
       idx = idx + 1
     end
   end
+]]
+autopilot_state.lanechange_request_command = autopilot_state.lanechange_route_dump_snippet .. [[
   local payload = nil
   if routeData and routeData.laneChanges and routeData.laneChanges[1] then
     local lc = routeData.laneChanges[1]
@@ -1001,11 +1008,43 @@ autopilot_state.lanechange_request_command = [[
     if curIdx and routeData.pathLength and routeData.pathLength[lc.pathIdx] and routeData.pathLength[curIdx] then
       dist = routeData.pathLength[lc.pathIdx] - routeData.pathLength[curIdx]
     end
-    payload = { side = lc.side, dist = dist, commit = lc.commit and true or false }
+    payload = {
+      side = lc.side, dist = dist, commit = lc.commit and true or false,
+      pathIdx = lc.pathIdx, alternate = lc.alternate,
+    }
   end
   local encoded = payload and jsonEncode(payload) or ''
   obj:queueGameEngineLua(string.format('extensions.driver_assistance_angelo234.receiveAutopilotLaneChange(%q)', encoded))
 ]]
+-- Ask the vehicle AI to commit its currently planned lane change now
+-- (setting laneChanges[1].commit is exactly what the AI does itself when
+-- its own distance threshold trips; from then on it signals and moves over
+-- towards the lane-change node). Guarded by the Autopilot flag, the
+-- expected side, and the expected alternate node so a stale request can
+-- never commit a different (newly replanned) lane change.
+autopilot_state.lanechange_commit_template = autopilot_state.lanechange_route_dump_snippet .. [[
+  if autopilotEarlyLaneChangeAngelo234 then
+    local lc = routeData and routeData.laneChanges and routeData.laneChanges[1] or nil
+    local expectedSide = %d
+    local expectedAlternate = %q
+    if lc and not lc.commit and lc.side and lc.side ~= 0
+      and ((expectedSide < 0 and lc.side < 0) or (expectedSide > 0 and lc.side > 0))
+      and (expectedAlternate == '' or tostring(lc.alternate or '') == expectedAlternate)
+      and (not routeData.plan or not routeData.plan[2] or not lc.pathIdx
+        or routeData.plan[2].pathidx <= lc.pathIdx) then
+      lc.commit = true
+    end
+  end
+]]
+autopilot_state.queueLaneChangeCommit = function(veh, laneChange)
+  if not veh or type(laneChange) ~= 'table' or not laneChange.dir then return end
+  local alternate = laneChange.alternate
+  if type(alternate) ~= 'string' and type(alternate) ~= 'number' then alternate = '' end
+  veh:queueLuaCommand(string.format(
+    autopilot_state.lanechange_commit_template,
+    laneChange.dir < 0 and -1 or 1,
+    tostring(alternate)))
+end
 
 autopilot_state.speed_template = [[
     if ai then
@@ -1120,6 +1159,8 @@ local function autopilotEngage(wpList, announce)
   autopilot_state.wasNudging = false
   autopilot_state.reverseManeuver = nil
   autopilot_state.signalQueueAvoidCarsOff = false
+  autopilot_state.laneChange = nil
+  autopilot_state.laneChangeCommitSent = nil
   autopilot_state.lcSubsystem = (hasLaneCenteringAssistPart()
     and autopilot_state.lcSubsystemPref ~= false) and true or false
   if M.queueLaneCenteringCorrection then M.queueLaneCenteringCorrection(veh, 0) end
@@ -1167,6 +1208,8 @@ autopilot_state.disengage = function(message)
   autopilot_state.wasNudging = false
   autopilot_state.lcSubsystem = false
   autopilot_state.signalQueueAvoidCarsOff = false
+  autopilot_state.laneChange = nil
+  autopilot_state.laneChangeCommitSent = nil
   autopilot_state.slotTimer = 0
   autopilot_state.routeKey = nil
   autopilot_state.noRouteTimer = 0
@@ -1349,8 +1392,10 @@ autopilot_state.refresh = function(dt, veh)
   end
 
   -- Periodically ask the vehicle AI for its next planned lane change.
+  -- Poll often enough that the pre-signal lead time and the early-commit
+  -- point are hit accurately even at highway speed.
   autopilot_state.lcTimer = (autopilot_state.lcTimer or 0) + (dt or 0)
-  if autopilot_state.lcTimer >= 0.8 then
+  if autopilot_state.lcTimer >= 0.25 then
     autopilot_state.lcTimer = 0
     if autopilot_state.lanechange_request_command then
       veh:queueLuaCommand(autopilot_state.lanechange_request_command)
@@ -1380,6 +1425,23 @@ autopilot_state.refresh = function(dt, veh)
   if autopilot_state.applySignalQueueAvoidCars then
     autopilot_state.applySignalQueueAvoidCars(veh,
       decision and decision.signalQueueVehicle)
+  end
+
+  -- Early lane-change commit: the assist has pre-signalled for the lead
+  -- time and the target lane is clear, so ask the vehicle AI to start its
+  -- planned lane change now instead of at its own late commit point. Sent
+  -- once per planned lane change (keyed by direction + alternate node).
+  if decision and decision.laneChange and decision.laneChange.earlyCommit then
+    local lc = decision.laneChange
+    local commitKey = tostring(lc.dir) .. '|' .. tostring(lc.alternate or '')
+    if autopilot_state.laneChangeCommitSent ~= commitKey then
+      autopilot_state.laneChangeCommitSent = commitKey
+      if autopilot_state.queueLaneChangeCommit then
+        autopilot_state.queueLaneChangeCommit(veh, lc)
+      end
+    end
+  elseif not (decision and decision.laneChange) then
+    autopilot_state.laneChangeCommitSent = nil
   end
 
   if decision and decision.routeDone then
@@ -4044,6 +4106,8 @@ M.receiveAutopilotLaneChange = function(payload)
       side = side,
       dist = tonumber(payload.dist),
       commit = payload.commit and true or false,
+      pathIdx = tonumber(payload.pathIdx),
+      alternate = payload.alternate,
       at = os.clock(),
     }
   else

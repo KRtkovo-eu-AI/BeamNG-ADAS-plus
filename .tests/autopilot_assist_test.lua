@@ -224,7 +224,9 @@ describe('autopilotAssist traffic signals', function()
 
   it('caps speed cautiously for lane changes, slower when blocked', function()
     local m = load()
-    expect(m._laneChangeCap(80, false)).toEqual(11.0)
+    -- No cap while the target lane is clear: slowing down would shrink the
+    -- AI's speed-dependent commit point and postpone the lane change.
+    expect(m._laneChangeCap(80, false)).toEqual(nil)
     expect(m._laneChangeCap(80, true)).toEqual(5.0)
     expect(m._laneChangeCap(30, true)).toEqual(2.5)
     expect(m._laneChangeCap(nil, true)).toEqual(2.5)
@@ -529,12 +531,93 @@ describe('autopilotAssist lane-change blinker direction', function()
     expect(m._laneChangeDir(nil)).toEqual(nil)
   end)
 
-  it('leaves lane-change indicator ownership to BeamNG AI', function()
+  it('plans signal and manoeuvre distances well ahead of the lane-change node', function()
     local m = load()
-    expect(m._laneChangeSignalOwnedByAI({side = -1})).toEqual(true)
-    expect(m._laneChangeSignalOwnedByAI({side = 1})).toEqual(true)
-    expect(m._laneChangeSignalOwnedByAI({side = 0})).toEqual(false)
-    expect(m._laneChangeSignalOwnedByAI(nil)).toEqual(false)
+    expect(m._laneChangeManeuverDist(0)).toEqual(70)
+    expect(m._laneChangeManeuverDist(8)).toEqual(88)
+    expect(m._laneChangeManeuverDist(14)).toEqual(124)
+    expect(m._laneChangeManeuverDist(25)).toEqual(190)
+    expect(m._laneChangeManeuverDist(30)).toEqual(220)
+    expect(m._laneChangeSignalDist(14)).toEqual(166)
+    -- signalling always starts before the lateral movement
+    expect(m._laneChangeSignalDist(25) > m._laneChangeManeuverDist(25)).toEqual(true)
+    expect(m._laneChangeSignalDist(8) > m._laneChangeManeuverDist(8)).toEqual(true)
+  end)
+
+  it('signals before the manoeuvre and only requests an early commit after the lead time', function()
+    local m = load()
+    -- speed 14 m/s: manoeuvre at 124 m, signal from 166 m
+    local far = m._laneChangeTiming(14, 200, false, false, 10)
+    expect(far.signal).toEqual(false)
+    expect(far.earlyCommit).toEqual(false)
+    local signalling = m._laneChangeTiming(14, 150, false, false, 0)
+    expect(signalling.signal).toEqual(true)
+    expect(signalling.earlyCommit).toEqual(false)
+    local tooSoon = m._laneChangeTiming(14, 120, false, false, 1.0)
+    expect(tooSoon.signal).toEqual(true)
+    expect(tooSoon.earlyCommit).toEqual(false) -- indicator lead time not elapsed yet
+    local ready = m._laneChangeTiming(14, 120, false, false, 2.5)
+    expect(ready.earlyCommit).toEqual(true)
+    local blocked = m._laneChangeTiming(14, 120, true, false, 5)
+    expect(blocked.earlyCommit).toEqual(false) -- target lane occupied alongside
+    local committed = m._laneChangeTiming(14, 120, false, true, 0)
+    expect(committed.signal).toEqual(true)
+    expect(committed.earlyCommit).toEqual(false) -- AI already committing
+    local unknown = m._laneChangeTiming(14, nil, false, false, 5)
+    expect(unknown.signal).toEqual(false)
+    expect(unknown.earlyCommit).toEqual(false)
+  end)
+
+  it('pre-signals a planned lane change itself, before the AI starts moving over', function()
+    local path = {}
+    for i = 0, 15 do path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 } } end
+    path[1].distToTarget = 300
+    local m = load({ groundMarkers = { routePlanner = { path = path } } })
+    local cmds = {}
+    local veh = { queueLuaCommand = function(_, c) cmds[#cmds + 1] = c end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 14,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    -- 150 m out at 14 m/s: inside the signal distance (166 m), before the
+    -- manoeuvre distance (124 m) -- indicator must already be on.
+    local dec = m.update(0.15, { veh = veh, props = props,
+      laneChange = { side = 1, dist = 150, commit = false, alternate = 'alt1' } })
+    expect(dec.blinker).toEqual(1)
+    expect(dec.laneChange.signal).toEqual(true)
+    expect(dec.laneChange.earlyCommit).toEqual(false)
+    local sentRight = false
+    for _, c in ipairs(cmds) do
+      if c:find('set_right_signal%(true, true%)') then sentRight = true end
+    end
+    expect(sentRight).toEqual(true)
+  end)
+
+  it('does not signal a lane change that is still far ahead, and waits when the target lane is blocked', function()
+    local path = {}
+    for i = 0, 15 do path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 } } end
+    path[1].distToTarget = 300
+    local gm = { routePlanner = { path = path } }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 14,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local veh = { queueLuaCommand = function() end, getID = function() return 1 end }
+    local mFar = load({ groundMarkers = gm })
+    local far = mFar.update(0.15, { veh = veh, props = props,
+      laneChange = { side = 1, dist = 300, commit = false, alternate = 'alt1' } })
+    expect(far.blinker).toEqual(0)
+    expect(far.laneChange.signal).toEqual(false)
+
+    local mBlocked = load({ groundMarkers = gm })
+    local frontData = { {}, { { other_veh_props = { center_pos = { x = 5, y = -3, z = 0 } } } } }
+    local blockedDec = mBlocked.update(0.15, { veh = veh, props = props, frontData = frontData,
+      laneChange = { side = 1, dist = 100, commit = false, alternate = 'alt1' } })
+    expect(blockedDec.laneChange.blocked).toEqual(true)
+    expect(blockedDec.laneChange.earlyCommit).toEqual(false)
+    expect(blockedDec.speedCapMs).toEqual(5.0)
   end)
 end)
 
