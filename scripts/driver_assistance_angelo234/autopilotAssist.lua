@@ -256,6 +256,40 @@ local function laneChangeTiming(speed, dist, blocked, committed, signalAgeSec)
   }
 end
 
+-- Curb side for pulling over at the destination: +1 = right-hand curb
+-- (right-hand traffic, the default), -1 = left-hand curb on left-hand
+-- traffic maps.
+local function curbSideSign()
+  if type(extra_utils.getRoadRules) == 'function' then
+    local ok, rules = pcall(extra_utils.getRoadRules)
+    if ok and type(rules) == 'table' and rules.rightHandDrive == false then
+      return -1
+    end
+  end
+  return 1
+end
+
+-- Approximate road half width at a position from the closest road node's
+-- radius (BeamNG graph nodes carry the road radius); nil when unavailable
+-- (tests, off-network positions), caller falls back to a fixed offset.
+local function roadHalfWidthAt(pos)
+  if not pos or type(extra_utils.getClosestRoadInfo) ~= 'function'
+    or type(extra_utils.getMapNode) ~= 'function' then
+    return nil
+  end
+  local query = pos
+  if type(vec3) == 'function' then
+    local okVec, v = pcall(vec3, pos.x, pos.y, pos.z or 0)
+    if okVec and v then query = v end
+  end
+  local ok, n1 = pcall(extra_utils.getClosestRoadInfo, query)
+  if not ok or not n1 then return nil end
+  local node = extra_utils.getMapNode(n1)
+  local radius = node and tonumber(node.radius)
+  if radius and radius > 1.5 then return radius end
+  return nil
+end
+
 -- Wrong-way watchdog step (pure): accumulate while clearly facing against
 -- the route at speed; triggers after ~1.2 s sustained.
 local function wrongWayStep(timer, alignment, speed, dt)
@@ -1308,6 +1342,63 @@ function M.update(dt, ctx)
     end
   end
 
+  -- Pull over to the curb at the destination: within 45 m of the route end
+  -- (last named waypoint, else the exact target), plan a stop point at the
+  -- curb side of the road, signal towards the curb, and let the extension
+  -- drive there with a slot traffic target at creep speed. Stateless per
+  -- analysis (the point is recomputed from the stable route end), latched
+  -- in practice by the proximity trigger.
+  local pullOverActive = false
+  local pullOverPoint = nil
+  local pullOverCurbDir = 1
+  local pullOverSpeed = nil
+  do
+    local endPos = (route and route.lastWpPos) or (route and route.exact) or nil
+    if route and route.points and #route.points >= 2 and endPos
+      and props and props.center_pos then
+      local edx = endPos.x - props.center_pos.x
+      local edy = endPos.y - props.center_pos.y
+      local distEnd = sqrt(edx * edx + edy * edy)
+      if distEnd <= 45 then
+        local total = route.cum[#route.cum]
+        local pEnd = pointAtDistance(route.points, route.cum, total)
+        local pBefore = pointAtDistance(route.points, route.cum, max(0, total - 15))
+        if pEnd and pBefore then
+          local ddx, ddy = pEnd.x - pBefore.x, pEnd.y - pBefore.y
+          local dl = sqrt(ddx * ddx + ddy * ddy)
+          if dl < 1e-6 and props.dir then
+            ddx, ddy = props.dir.x, props.dir.y
+            dl = sqrt(ddx * ddx + ddy * ddy)
+          end
+          if dl > 1e-6 then
+            ddx, ddy = ddx / dl, ddy / dl
+            pullOverCurbDir = curbSideSign()
+            local vehHalf = tonumber(props.half_x) or 0.9
+            local halfW = roadHalfWidthAt(endPos)
+            local lateralMag = halfW
+              and clamp(halfW - vehHalf - 0.4, 1.2, 5.5) or 2.4
+            local lateral = pullOverCurbDir * lateralMag
+            -- Right vector of the route direction is (dy, -dx); the signed
+            -- lateral above already accounts for the curb side.
+            local rx, ry = ddy, -ddx
+            local baseX = endPos.x - ddx * 3
+            local baseY = endPos.y - ddy * 3
+            pullOverPoint = {
+              x = baseX + rx * lateral,
+              y = baseY + ry * lateral,
+              z = endPos.z or 0,
+            }
+            local pdx = pullOverPoint.x - props.center_pos.x
+            local pdy = pullOverPoint.y - props.center_pos.y
+            local distToPoint = sqrt(pdx * pdx + pdy * pdy)
+            pullOverSpeed = clamp(distToPoint * 0.35, 1.5, 5.0)
+            pullOverActive = true
+          end
+        end
+      end
+    end
+  end
+
   -- Lane change (planned by the AI, reported via extension ctx): Autopilot
   -- owns the indicator here. Signal well before the lateral movement starts
   -- (laneChangeTiming), keep/repair the signal while the manoeuvre runs,
@@ -1331,10 +1422,16 @@ function M.update(dt, ctx)
     if lcCommitted then
       -- Manoeuvre already running: its indicator wins over a turn signal.
       finalBlinkerDir = lcDir
-    elseif timing.signal
-      and (finalBlinkerDir == 0 or lcDir == turnDir
-        or (lcDist ~= nil and lcDist < (decision.turnDist or huge))) then
-      finalBlinkerDir = lcDir
+    elseif timing.signal then
+      -- The lane-change indicator wins over an opposite turn signal too:
+      -- signalling the (later) bend while the car is already moving sideways
+      -- into the other lane shows exactly the wrong blinker. Only an
+      -- imminent turn (within 25 m) outranks a not-yet-committed lane change.
+      local turnImminent = turnDir ~= 0 and turnDir ~= lcDir
+        and decision.turnDist ~= nil and decision.turnDist <= 25
+      if not turnImminent then
+        finalBlinkerDir = lcDir
+      end
     end
     -- Track how long this lane change's indicator has actually been on;
     -- the lead time must elapse before we ask the AI to move over.
@@ -1352,6 +1449,7 @@ function M.update(dt, ctx)
     end
     timing = laneChangeTiming(speed, lcDist, blocked, lcCommitted, signalAge)
     local earlyCommit = timing.earlyCommit
+      and not pullOverActive
       and not decision.hold and not decision.signalStopActive
       -- A nearer opposite turn takes precedence; do not move over into a
       -- lane change that only becomes relevant after that turn.
@@ -1367,6 +1465,14 @@ function M.update(dt, ctx)
   else
     S.laneChangeSignal = nil
   end
+  -- Pulling over outranks both lane-change and turn signals: the car is
+  -- moving towards the curb now, so signal towards the curb.
+  if pullOverActive then
+    finalBlinkerDir = pullOverCurbDir
+  end
+  decision.pullOver = pullOverActive or nil
+  decision.pullOverPoint = pullOverPoint
+  decision.pullOverSpeed = pullOverSpeed
   decision.blinker = finalBlinkerDir
   -- Always drive the indicator from here, including during a planned lane
   -- change: applyBlinker only sends on a real mismatch, so it pre-signals
@@ -1393,9 +1499,21 @@ function M.update(dt, ctx)
     distToLastWp = sqrt(dx * dx + dy * dy)
   end
   decision.distToLastWp = distToLastWp
-  decision.finalApproach = false
+  decision.finalApproach = pullOverActive or false
 
-  if lastWpPos and distToLastWp <= 3.5 and speed < 0.6 then
+  local distToPullOver = huge
+  if pullOverPoint and props and props.center_pos then
+    local pdx = pullOverPoint.x - props.center_pos.x
+    local pdy = pullOverPoint.y - props.center_pos.y
+    distToPullOver = sqrt(pdx * pdx + pdy * pdy)
+  end
+  decision.distToPullOver = distToPullOver
+
+  -- Reached: stopped at the last waypoint (original behaviour), or stopped
+  -- at the pull-over point by the curb. The waypoint check doubles as the
+  -- fallback when the curb point cannot be reached exactly.
+  if (lastWpPos and distToLastWp <= 3.5 and speed < 0.6)
+    or (pullOverActive and distToPullOver <= 4 and speed < 0.6) then
     S.reachedTimer = S.reachedTimer + stepDt
     if S.reachedTimer >= 0.7 then decision.routeDone = true end
   else
@@ -1415,7 +1533,7 @@ function M.update(dt, ctx)
   if route and props and props.center_pos and props.dir
     and isNum(decision.remaining) and decision.remaining > 10
     and distToLastWp > 10 and not decision.routeDone and not decision.hold
-    and not decision.signalStopActive
+    and not decision.signalStopActive and not pullOverActive
     and speed < 0.4 then
     if not S.stuck then
       S.stuck = { timer = 0, reverseRequested = false, rerouteRequested = false }

@@ -350,7 +350,7 @@ describe('autopilotAssist exact destination', function()
       dec = m.update(0.15, { veh = veh, props = props })
     end
     expect(dec.routeDone).toEqual(true)
-    expect(dec.finalApproach).toEqual(false)
+    expect(dec.finalApproach).toEqual(true) -- stopped at the destination: pull-over final approach
   end)
 
   it('does not report route done while still driving through the last waypoint area', function()
@@ -618,6 +618,84 @@ describe('autopilotAssist lane-change blinker direction', function()
     expect(blockedDec.laneChange.blocked).toEqual(true)
     expect(blockedDec.laneChange.earlyCommit).toEqual(false)
     expect(blockedDec.speedCapMs).toEqual(5.0)
+  end)
+
+  it('signals the lane-change direction, not an opposite bend, while moving over', function()
+    -- right bend at x=75, left lane change signalling at 150 m out
+    local path = {
+      { pos = { x = 0, y = 0, z = 0 } }, { pos = { x = 25, y = 0, z = 0 } },
+      { pos = { x = 50, y = 0, z = 0 } }, { pos = { x = 75, y = 0, z = 0 } },
+      { pos = { x = 100, y = -25, z = 0 } }, { pos = { x = 125, y = -50, z = 0 } },
+    }
+    path[1].distToTarget = 300
+    local m = load({ groundMarkers = { routePlanner = { path = path } } })
+    local veh = { queueLuaCommand = function() end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 14,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local dec = m.update(0.15, { veh = veh, props = props,
+      laneChange = { side = -1, dist = 150, commit = false, alternate = 'altL' } })
+    expect(dec.turnDir).toEqual(1) -- the bend to the right is detected...
+    expect(dec.blinker).toEqual(-1) -- ...but the car is moving left, so it signals left
+  end)
+
+  it('lets an imminent opposite turn outrank an uncommitted lane change', function()
+    -- right bend at x=25 (imminent), left lane change still 150 m out
+    local path = {
+      { pos = { x = 0, y = 0, z = 0 } }, { pos = { x = 25, y = 0, z = 0 } },
+      { pos = { x = 50, y = -25, z = 0 } }, { pos = { x = 75, y = -50, z = 0 } },
+    }
+    path[1].distToTarget = 300
+    local m = load({ groundMarkers = { routePlanner = { path = path } } })
+    local veh = { queueLuaCommand = function() end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 14,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local dec = m.update(0.15, { veh = veh, props = props,
+      laneChange = { side = -1, dist = 150, commit = false, alternate = 'altL' } })
+    expect(dec.blinker).toEqual(1)
+  end)
+
+  it('plans a curb pull-over with indicator near the destination and finishes there', function()
+    local path = {}
+    for i = 0, 10 do
+      path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 }, wp = (i == 10 and 'dest' or nil) }
+    end
+    path[1].distToTarget = 200
+    local gm = { routePlanner = { path = path } }
+    local veh = { queueLuaCommand = function() end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 170, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 8,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local mFar = load({ groundMarkers = gm })
+    props.center_pos.x = 0
+    local far = mFar.update(0.15, { veh = veh, props = props })
+    expect(far.pullOver).toEqual(nil)
+
+    local m = load({ groundMarkers = gm })
+    props.center_pos.x = 170
+    props.speed = 8
+    local dec = m.update(0.15, { veh = veh, props = props })
+    expect(dec.pullOver).toEqual(true)
+    expect(dec.finalApproach).toEqual(true)
+    expect(dec.blinker).toEqual(1) -- signalling towards the right curb
+    expect(dec.pullOverPoint ~= nil).toEqual(true)
+    expect(dec.pullOverPoint.x > 190 and dec.pullOverPoint.x < 200).toEqual(true)
+    expect(dec.pullOverPoint.y < -2 and dec.pullOverPoint.y > -3).toEqual(true)
+    expect(dec.pullOverSpeed >= 1.5 and dec.pullOverSpeed <= 5).toEqual(true)
+    -- stopped at the curb point: route done (Autopilot disengages there)
+    props.center_pos.x = dec.pullOverPoint.x
+    props.center_pos.y = dec.pullOverPoint.y
+    props.speed = 0
+    local done = nil
+    for _ = 1, 8 do done = m.update(0.15, { veh = veh, props = props }) end
+    expect(done.routeDone).toEqual(true)
   end)
 end)
 

@@ -1157,6 +1157,7 @@ local function autopilotEngage(wpList, announce)
   autopilot_state.stuckReverseDone = false
   autopilot_state.stuckRerouteTried = false
   autopilot_state.wasNudging = false
+  autopilot_state.wasPullingOver = false
   autopilot_state.reverseManeuver = nil
   autopilot_state.signalQueueAvoidCarsOff = false
   autopilot_state.laneChange = nil
@@ -1206,6 +1207,7 @@ autopilot_state.disengage = function(message)
   autopilot_state.stuckReverseDone = false
   autopilot_state.stuckRerouteTried = false
   autopilot_state.wasNudging = false
+  autopilot_state.wasPullingOver = false
   autopilot_state.lcSubsystem = false
   autopilot_state.signalQueueAvoidCarsOff = false
   autopilot_state.laneChange = nil
@@ -1528,6 +1530,26 @@ if electrics then electrics.values.throttleOverride = 0; electrics.values.brakeO
       ep.x, ep.y, ep.z or 0, decision.escapeSpeed or 1.8))
     autopilot_state.wasNudging = true
     return
+  end
+
+  -- Pull over to the curb at the destination (assist decides, extension
+  -- acts): drive to the planned curb point at creep speed via a slot
+  -- traffic target, exactly like the nudge escape above. The assist marks
+  -- routeDone once stopped there, which disengages above on a later pass.
+  if decision and decision.pullOver and decision.pullOverPoint
+    and not decision.wrongWay and (decision.alignment == nil or decision.alignment > -0.2) then
+    local pp = decision.pullOverPoint
+    veh:queueLuaCommand(string.format(
+      "if ai and ai.setSlotTrafficTarget then ai.setSlotTrafficTarget(%f, %f, %f, %f) end",
+      pp.x, pp.y, pp.z or 0, decision.pullOverSpeed or 3))
+    autopilot_state.wasPullingOver = true
+    return
+  end
+  if autopilot_state.wasPullingOver then
+    -- Pull-over ended without routeDone (e.g. route cleared): re-engage
+    -- the route like after a nudge.
+    autopilot_state.wasPullingOver = false
+    autopilot_state.routeKey = nil
   end
   if autopilot_state.wasNudging then
     -- Nudge finished (moving again or phase passed): re-engage the route.
