@@ -562,6 +562,174 @@ local function emergencyHazardStep(hazard, speed, dt, now)
   return hazard.active and true or false
 end
 
+-- Velocity vector of a vehicle-props table (pure): the real velocity when
+-- present, otherwise heading * speed.
+local function propsVelocityXY(p)
+  if not p then return nil, nil end
+  local v = p.velocity
+  if type(v) == 'table' and isNum(tonumber(v.x)) and isNum(tonumber(v.y)) then
+    return tonumber(v.x), tonumber(v.y)
+  end
+  if p.dir and isNum(tonumber(p.speed)) then
+    local dl = sqrt((tonumber(p.dir.x) or 0) ^ 2 + (tonumber(p.dir.y) or 0) ^ 2)
+    if dl > 1e-6 then
+      return tonumber(p.dir.x) / dl * tonumber(p.speed),
+        tonumber(p.dir.y) / dl * tonumber(p.speed)
+    end
+  end
+  return nil, nil
+end
+
+-- Dangerous-vehicle detection for the horn (pure): a threat is a real
+-- collision course (closest approach within the combined vehicle widths
+-- within 2.5 s), an urgent same-lane rear-end closing situation, or a
+-- vehicle cutting sideways into the ego lane. Ordinary traffic -- a queue
+-- ahead, an oncoming car in its own lane, a vehicle merely being yielded
+-- to -- is not a threat and must not trigger the horn.
+local function hornThreat(ctx, props)
+  if not ctx or not props or not props.center_pos or not props.dir then return nil end
+  local fl = sqrt(props.dir.x * props.dir.x + props.dir.y * props.dir.y)
+  local rl = props.dir_right
+    and sqrt(props.dir_right.x * props.dir_right.x + props.dir_right.y * props.dir_right.y) or nil
+  if fl < 1e-6 or not rl or rl < 1e-6 then return nil end
+  local fx, fy = props.dir.x / fl, props.dir.y / fl
+  local rx, ry = props.dir_right.x / rl, props.dir_right.y / rl
+  local egoHalfX = tonumber(props.half_x) or 0.9
+  local egoHalfY = tonumber(props.half_y) or 2.2
+  local egoGroundZ = (props.center_pos.z or 0) - (tonumber(props.half_z) or 0.8)
+  local evx, evy = propsVelocityXY(props)
+  if evx == nil then evx, evy = fx * (tonumber(props.speed) or 0), fy * (tonumber(props.speed) or 0) end
+  local ownId = props.id
+  if ownId == nil and ctx.veh and ctx.veh.getID then
+    local ok, id = pcall(function() return ctx.veh:getID() end)
+    if ok then ownId = id end
+  end
+
+  local best = nil
+  local seen = {}
+  local function consider(otherProps, objectId)
+    if type(otherProps) ~= 'table' or not otherProps.center_pos then return end
+    local id = otherProps.id or objectId
+    if id ~= nil and (id == ownId or seen[id]) then return end
+    if id ~= nil then seen[id] = true end
+    local dx = otherProps.center_pos.x - props.center_pos.x
+    local dy = otherProps.center_pos.y - props.center_pos.y
+    if dx * dx + dy * dy > 4900 then return end
+    local otherGroundZ = (otherProps.center_pos.z or 0) - (tonumber(otherProps.half_z) or 0.8)
+    if abs(otherGroundZ - egoGroundZ) > 3 then return end
+    local lon = dx * fx + dy * fy
+    local lat = dx * rx + dy * ry
+    local otherHalfX = tonumber(otherProps.half_x) or 0.9
+    local otherHalfY = tonumber(otherProps.half_y) or 2.2
+    local widthSum = egoHalfX + otherHalfX
+    local ovx, ovy = propsVelocityXY(otherProps)
+    if ovx == nil then ovx, ovy = 0, 0 end
+    local rvx, rvy = ovx - evx, ovy - evy
+    local relSpeed2 = rvx * rvx + rvy * rvy
+
+    local headingDot = nil
+    if otherProps.dir then
+      local odl = sqrt((tonumber(otherProps.dir.x) or 0) ^ 2 + (tonumber(otherProps.dir.y) or 0) ^ 2)
+      if odl > 1e-6 then
+        headingDot = fx * (tonumber(otherProps.dir.x) / odl)
+          + fy * (tonumber(otherProps.dir.y) / odl)
+      end
+    end
+    local sameDirection = headingDot ~= nil and headingDot > 0.5
+
+    local threat = nil
+    if relSpeed2 > 0.04 then
+      local tca = -(dx * rvx + dy * rvy) / relSpeed2
+      if tca >= 0 and tca <= 2.5 then
+        local fdx, fdy = dx + rvx * tca, dy + rvy * tca
+        local dca = sqrt(fdx * fdx + fdy * fdy)
+        if dca <= widthSum + 0.7 then
+          if sameDirection and lon > 0 and abs(lat) <= widthSum + 0.4 then
+            -- Plain rear-end closing: only horn when genuinely urgent
+            -- (imminent impact by bumper gap, or the lead vehicle braking hard).
+            local otherBraking = otherProps.acceleration
+              and tonumber(otherProps.acceleration.y) or 0
+            local gap = lon - egoHalfY - otherHalfY
+            local closing = (evx * fx + evy * fy) - (ovx * fx + ovy * fy)
+            local gapTtc = closing > 0.1 and gap / closing or huge
+            if gapTtc < 0.9 or otherBraking >= 3 then
+              threat = { vehicleId = id, kind = 'rear-end', ttc = gapTtc, dca = dca }
+            end
+          else
+            threat = { vehicleId = id, kind = 'collision-course', ttc = tca, dca = dca }
+          end
+        end
+      end
+    end
+
+    if not threat and sameDirection and lon > -2 and lon < 30 and abs(lat) < 5 then
+      -- Cutting sideways into the ego lane from alongside/ahead.
+      local latRate = rvx * rx + rvy * ry
+      local closingSideways = lat ~= 0 and (-latRate * (lat > 0 and 1 or -1)) or 0
+      if closingSideways > 1.2 and abs(lat) <= widthSum + 2.4 then
+        threat = { vehicleId = id, kind = 'cut-in', ttc = nil, dca = abs(lat) }
+      end
+    end
+
+    if threat and (not best or (threat.ttc or 99) < (best.ttc or 99)) then
+      best = threat
+    end
+  end
+
+  local gaveCandidates = false
+  local front = ctx.frontData
+  if type(front) == 'table' then
+    for _, slot in ipairs({ 2, 3 }) do
+      local detections = front[slot]
+      if type(detections) == 'table' and #detections > 0 then
+        gaveCandidates = true
+        for _, d in ipairs(detections) do
+          local op = type(d) == 'table' and d.other_veh_props or nil
+          consider(op, op and op.id)
+        end
+      end
+    end
+  end
+  if type(front) ~= 'table' and ctx.scanVehicles
+    and type(extra_utils.getVehicleProperties) == 'function'
+    and type(extra_utils.isVehicleGhost) == 'function' then
+    local objects = rawget(_G, 'be')
+    if objects and type(objects.getObjectCount) == 'function'
+      and type(objects.getObject) == 'function' then
+      local okCount, count = pcall(function() return objects:getObjectCount() end)
+      if okCount and type(count) == 'number' then
+        for i = 0, count - 1 do
+          local okObject, other = pcall(function() return objects:getObject(i) end)
+          local okId, id = pcall(function() return other and other:getID() end)
+          if okObject and other and okId and id ~= ownId then
+            local okProps, otherProps = pcall(extra_utils.getVehicleProperties, other)
+            if okProps and otherProps then
+              local okGhost, ghost = pcall(extra_utils.isVehicleGhost, other, otherProps)
+              if okGhost and not ghost then consider(otherProps, id) end
+            end
+          end
+        end
+      end
+    end
+  end
+  return best
+end
+
+-- Horn blast gate (pure state machine): a threat starts one short blast
+-- (0.7 s); the cooldown (7 s) prevents repeated honking in continuing
+-- traffic. Returns sounding, started.
+local function hornStep(horn, threat, now)
+  if type(horn) ~= 'table' then return false, false end
+  now = tonumber(now) or os.clock()
+  local started = false
+  if threat and now >= (horn.cooldownUntil or -9) and now >= (horn.untilAt or -9) then
+    horn.untilAt = now + 0.7
+    horn.cooldownUntil = now + 7.0
+    started = true
+  end
+  return (horn.untilAt ~= nil and now < horn.untilAt), started
+end
+
 -- Graduated response while Autopilot is stopped mid-route with no signal
 -- hold (e.g. waiting to turn left across an oncoming vehicle that is also
 -- stuck turning): wait briefly, creep around the blocker, reverse a
@@ -752,6 +920,7 @@ local S = {
   lightsSent = nil,     -- last headlight state commanded by Autopilot
   lightsSentAt = -9,
   nightHighSent = false, -- high beam already requested once to arm dimming
+  horn = { untilAt = nil, cooldownUntil = -9, sent = false }, -- horn blast gate
   decision = nil,
 }
 M._state = S
@@ -877,6 +1046,17 @@ local function readIsNight(ctx)
   return false
 end
 
+local function applyHorn(veh, sounding)
+  if not veh or type(S.horn) ~= 'table' then return end
+  if sounding and not S.horn.sent then
+    queueCmd(veh, "if electrics and electrics.horn then electrics.horn(true) end")
+    S.horn.sent = true
+  elseif not sounding and S.horn.sent then
+    queueCmd(veh, "if electrics and electrics.horn then electrics.horn(false) end")
+    S.horn.sent = false
+  end
+end
+
 function M.stopBlinker(veh)
   S.blinker = 0
   S.blinkerSent = 0
@@ -898,6 +1078,10 @@ local function resetEffects(veh)
   S.lightsSent = nil
   S.lightsSentAt = -9
   S.nightHighSent = false
+  if S.horn and S.horn.sent then
+    queueCmd(veh, "if electrics and electrics.horn then electrics.horn(false) end")
+  end
+  S.horn = { untilAt = nil, cooldownUntil = -9, sent = false }
   M.stopBlinker(veh)
   S.briefStops = {}
   S.activeStop = nil
@@ -1705,6 +1889,16 @@ function M.update(dt, ctx)
   decision.night = isNight or nil
   decision.lightsState = lightsTarget or actualLights
 
+  -- Horn ----------------------------------------------------------------------
+  -- One short blast when another vehicle genuinely endangers/limits the
+  -- ego vehicle; the gate enforces a long cooldown between blasts.
+  local horn = hornThreat(ctx, props)
+  local hornSounding, hornStarted = hornStep(S.horn, horn, os.clock())
+  if veh then applyHorn(veh, hornSounding) end
+  decision.hornThreat = horn
+  decision.horn = hornSounding or nil
+  decision.hornStarted = hornStarted or nil
+
   -- Traffic signals ---------------------------------------------------------
   local signal = checkSignal(veh, props, route)
   if signal then
@@ -2091,6 +2285,7 @@ function M.reset()
   S.lightsSent = nil
   S.lightsSentAt = -9
   S.nightHighSent = false
+  S.horn = { untilAt = nil, cooldownUntil = -9, sent = false }
   S.exactTarget = nil
   S.decision = nil
 end
@@ -2126,6 +2321,8 @@ M._actualLightsState = actualLightsState
 M._actualHazardOn = actualHazardOn
 M._autopilotLightsTarget = autopilotLightsTarget
 M._emergencyHazardStep = emergencyHazardStep
+M._hornThreat = hornThreat
+M._hornStep = hornStep
 M._routeLateral = routeLateral
 M._planOffRoadEscape = planOffRoadEscape
 M._scanOffRoadRays = scanOffRoadRays

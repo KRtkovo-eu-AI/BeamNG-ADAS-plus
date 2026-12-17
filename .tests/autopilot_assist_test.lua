@@ -1221,3 +1221,112 @@ describe('autopilotAssist lights and emergency hazards', function()
     expect(leftAt ~= nil and warnOffAt < leftAt).toEqual(true)
   end)
 end)
+
+describe('autopilotAssist horn', function()
+  local function egoProps(speed)
+    return {
+      id = 1, center_pos = { x = 0, y = 0, z = 0 },
+      dir = { x = 1, y = 0, z = 0 }, dir_right = { x = 0, y = -1, z = 0 },
+      velocity = { x = speed, y = 0, z = 0 }, speed = speed,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+  end
+
+  local function otherProps(x, y, dirX, dirY, vx, vy, extra)
+    local p = {
+      id = 2, center_pos = { x = x, y = y, z = 0 },
+      dir = { x = dirX, y = dirY, z = 0 },
+      velocity = { x = vx, y = vy, z = 0 },
+      speed = math.sqrt(vx * vx + vy * vy),
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    if extra then for k, v in pairs(extra) do p[k] = v end end
+    return p
+  end
+
+  local function threatFor(ego, other)
+    local m = load()
+    local ctx = { frontData = { {}, { { other_veh_props = other } } } }
+    return m._hornThreat(ctx, ego)
+  end
+
+  it('detects head-on and crossing collision courses', function()
+    local headOn = threatFor(egoProps(10), otherProps(30, 0, -1, 0, -10, 0))
+    expect(headOn ~= nil).toEqual(true)
+    expect(headOn.kind).toEqual('collision-course')
+    local crossing = threatFor(egoProps(10), otherProps(20, -20, 0, 1, 0, 10))
+    expect(crossing ~= nil).toEqual(true)
+    expect(crossing.kind).toEqual('collision-course')
+  end)
+
+  it('does not horn for ordinary traffic, queues or adjacent oncoming lanes', function()
+    -- oncoming vehicle properly in its own lane
+    expect(threatFor(egoProps(10), otherProps(30, 3.6, -1, 0, -10, 0))).toEqual(nil)
+    -- stopped queue ahead while ego is also stopped
+    expect(threatFor(egoProps(0), otherProps(15, 0, 1, 0, 0, 0))).toEqual(nil)
+    -- same-direction lead vehicle at a comfortable gap (TTC > 2 s)
+    expect(threatFor(egoProps(20), otherProps(25, 0, 1, 0, 10, 0))).toEqual(nil)
+    -- crossing vehicle whose path misses the ego vehicle by metres
+    expect(threatFor(egoProps(10), otherProps(20, -26, 0, 1, 0, 10))).toEqual(nil)
+  end)
+
+  it('horns for urgent rear-end closing and for a vehicle cutting into the lane', function()
+    local urgent = threatFor(egoProps(20), otherProps(12, 0, 1, 0, 10, 0))
+    expect(urgent ~= nil).toEqual(true)
+    expect(urgent.kind).toEqual('rear-end')
+    local brakingLead = threatFor(egoProps(20), otherProps(20, 0, 1, 0, 10, 0,
+      { acceleration = { x = 0, y = 4, z = 0 } }))
+    expect(brakingLead ~= nil).toEqual(true)
+    local cutIn = threatFor(egoProps(10), otherProps(15, 3, 1, 0, 9, -3))
+    expect(cutIn ~= nil).toEqual(true)
+    expect(cutIn.kind).toEqual('cut-in')
+  end)
+
+  it('gives one short blast and then enforces a long cooldown', function()
+    local m = load()
+    local horn = { untilAt = nil, cooldownUntil = -9, sent = false }
+    local threat = { vehicleId = 2, kind = 'collision-course' }
+    local sounding, started = m._hornStep(horn, threat, 0)
+    expect(sounding).toEqual(true)
+    expect(started).toEqual(true)
+    local sounding2, started2 = m._hornStep(horn, threat, 0.3)
+    expect(sounding2).toEqual(true)
+    expect(started2).toEqual(false)
+    local sounding3 = m._hornStep(horn, threat, 0.8)
+    expect(sounding3).toEqual(false)
+    local sounding4, started4 = m._hornStep(horn, threat, 3)
+    expect(sounding4).toEqual(false) -- still in cooldown
+    expect(started4).toEqual(false)
+    local sounding5, started5 = m._hornStep(horn, threat, 7.1)
+    expect(sounding5).toEqual(true)
+    expect(started5).toEqual(true)
+  end)
+
+  it('sounds the horn once for an oncoming vehicle in our lane', function()
+    local path = {}
+    for i = 0, 12 do path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 } } end
+    path[1].distToTarget = 240
+    local m = load({ groundMarkers = { routePlanner = { path = path } } })
+    local cmds = {}
+    local veh = { queueLuaCommand = function(_, c) cmds[#cmds + 1] = c end, getID = function() return 1 end }
+    local props = egoProps(10)
+    props.dir_right = { x = 0, y = -1, z = 0 }
+    local oncoming = otherProps(30, 0, -1, 0, -10, 0)
+    local ctx = { veh = veh, props = props, ev = { lights_state = 1 },
+      frontData = { {}, {}, { { other_veh_props = oncoming } } } }
+    local dec = m.update(0.15, ctx)
+    expect(dec.hornThreat ~= nil).toEqual(true)
+    expect(dec.horn).toEqual(true)
+    local onCount = 0
+    for _, c in ipairs(cmds) do
+      if c:find('electrics.horn(true)', 1, true) then onCount = onCount + 1 end
+    end
+    expect(onCount).toEqual(1)
+    m.update(0.15, ctx) -- same threat inside the cooldown: no second blast
+    local onCount2 = 0
+    for _, c in ipairs(cmds) do
+      if c:find('electrics.horn(true)', 1, true) then onCount2 = onCount2 + 1 end
+    end
+    expect(onCount2).toEqual(1)
+  end)
+end)
