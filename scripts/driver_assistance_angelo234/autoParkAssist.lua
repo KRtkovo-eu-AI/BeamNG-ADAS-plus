@@ -58,7 +58,7 @@ local function findParallelGap(parked, egoLen)
     for _, p in ipairs(parked) do
       -- Entries without classification (tests/legacy) count as parallel;
       -- explicitly angled/perpendicular cars are bay neighbours, not a row.
-      if p.parallel ~= false and p.t * sideSign > 1.2 and p.t * sideSign < 5.5 then
+      if p.parallel ~= false and p.t * sideSign > 1.0 and p.t * sideSign < 9.0 then
         row[#row + 1] = p
       end
     end
@@ -138,7 +138,7 @@ local function findBaySpot(parked, egoLen, egoWid)
   for _, sideSign in ipairs({ 1, -1 }) do
     local row = {}
     for _, p in ipairs(parked) do
-      if (p.perpendicular or p.angled) and p.t * sideSign > 1.2 and p.t * sideSign < 7.0 then
+      if (p.perpendicular or p.angled) and p.t * sideSign > 1.0 and p.t * sideSign < 14.0 then
         row[#row + 1] = p
       end
     end
@@ -149,7 +149,7 @@ local function findBaySpot(parked, egoLen, egoWid)
       local turnA, turnB = turnOf(a), turnOf(b)
       local turnAvg = (turnA + turnB) * 0.5
       local depth = min((a.halfT or 2.2) * 2, (b.halfT or 2.2) * 2)
-      if width >= needW and abs(a.t - b.t) < 1.4 and abs(turnA - turnB) < 0.35
+      if width >= needW and abs(a.t - b.t) < 2.2 and abs(turnA - turnB) < 0.45
         and depth >= egoLen - 1.2 then
         local centerS = (a.sMax + b.sMin) * 0.5
         local halfDepth = ((a.halfT or 2.2) + (b.halfT or 2.2)) * 0.5
@@ -484,6 +484,73 @@ local function egoDimensions(props)
   return len, wid
 end
 
+-- A painted or mapped stall in the ego frame. axisS/axisT is the stall's
+-- long axis. allowHere keeps the stall the car is already sitting in, which
+-- is an exit, not a place to drive into.
+local function boxToSpot(s, t, axisS, axisT, width, length, egoLen, egoWid, allowHere)
+  egoLen = egoLen or 4.2
+  egoWid = egoWid or 1.8
+  width = width or 2.4
+  length = length or 5.2
+  local alen = sqrt((axisS or 0) ^ 2 + (axisT or 0) ^ 2)
+  if alen < 1e-4 or length < egoLen * 0.85 or width < egoWid + 0.25 then return nil end
+  axisS, axisT = axisS / alen, axisT / alen
+  local rx, ry = axisT, -axisS
+  local function inside(px, py, padL, padW)
+    local dx, dy = px - s, py - t
+    return abs(dx * axisS + dy * axisT) <= length * 0.5 + padL
+      and abs(dx * rx + dy * ry) <= width * 0.5 + padW
+  end
+  if not allowHere and inside(0, 0, 0.2, 0.2) then return nil end
+  if not allowHere and (s < -8 or s > 28 or abs(t) < 1.3 or abs(t) > 16) then return nil end
+  local side = t >= 0 and 1 or -1
+  local turn = atan2(abs(axisT), abs(axisS))
+  if turn < 0.40 then
+    return {
+      type = 'parallel', sideSign = side,
+      gapSMin = s - length * 0.5, gapSMax = s + length * 0.5, gapLen = length,
+      rowT = t, rowHalfW = width * 0.5,
+      centerS = s, fromMap = true,
+    }
+  end
+  local intoS, intoT = axisS, axisT
+  if intoT * side < 0 then intoS, intoT = -intoS, -intoT end
+  local turnMag = atan2(abs(intoT), math.max(abs(intoS), 1e-4))
+  if turnMag < 0.40 then turnMag = math.pi / 2 end
+  local edgeS = s - intoS * length * 0.5
+  local edgeT = t - intoT * length * 0.5
+  return {
+    type = turnMag > 1.22 and 'perpendicular' or 'angled',
+    sideSign = side, centerS = s, width = width,
+    gapSMin = s - width * 0.5, gapSMax = s + width * 0.5, gapLen = width,
+    rowT = edgeT, rowHalfW = length * 0.5, edgeT = edgeT,
+    finalS = s, finalT = t, turnAngle = turnMag, depth = length,
+    fromMap = true,
+  }
+end
+
+-- Pick the free stall closest to a comfortable pull-in point ahead.
+local function rankedBoxSpots(boxes, egoLen, egoWid)
+  local list = {}
+  if type(boxes) ~= 'table' then return list end
+  for _, box in ipairs(boxes) do
+    if box and not box.occupied then
+      local spot = boxToSpot(box.s, box.t, box.axisS, box.axisT, box.width, box.length, egoLen, egoWid, false)
+      if spot then
+        local center = spot.centerS or ((spot.gapSMin + spot.gapSMax) * 0.5)
+        spot._score = abs(center - 5) + abs(abs(box.t) - 4) * 0.25
+        list[#list + 1] = spot
+      end
+    end
+  end
+  table.sort(list, function(a, b) return a._score < b._score end)
+  return list
+end
+
+local function bestBoxSpot(boxes, egoLen, egoWid)
+  return rankedBoxSpots(boxes, egoLen, egoWid)[1]
+end
+
 -- Parked-car scan ----------------------------------------------------------------
 
 local function scanParkedCars(props)
@@ -496,7 +563,7 @@ local function scanParkedCars(props)
     if other.getJBeamFilename and other:getJBeamFilename() == 'unicycle' then return end
     local okCall, p2 = pcall(extra_utils.getVehicleProperties, other)
     if not okCall or not p2 or p2.id == myId then return end
-    if (p2.speed or 0) > 0.6 then return end
+    if (p2.speed or 0) > 1.5 then return end
     local dx, dy = p2.center_pos.x - props.center_pos.x, p2.center_pos.y - props.center_pos.y
     if dx * dx + dy * dy > 35 * 35 then return end
     if extra_utils.isVehicleGhost and extra_utils.isVehicleGhost(other, p2) then return end
@@ -508,13 +575,13 @@ local function scanParkedCars(props)
     if ol < 1e-6 then return end
     local along = (p2.dir.x / ol) * fwdx + (p2.dir.y / ol) * fwdy
     local turnMag = math.atan2(abs((p2.dir.x / ol) * frame.rx + (p2.dir.y / ol) * frame.ry), abs(along))
-    local parallel = abs(along) >= 0.94
-    local perpendicular = abs(along) <= 0.34
+    local parallel = abs(along) >= 0.90
+    local perpendicular = abs(along) <= 0.50
     local s, t = worldToFrame(frame, p2.center_pos.x, p2.center_pos.y)
     local halfLenS = 2.1
     local halfW = p2.half_x or 0.9
     local halfT = halfW
-    if p2.half_y then
+    if p2.half_y and p2.dir_right then
       local rightAlong = abs((p2.dir_right.x * fwdx + p2.dir_right.y * fwdy))
       halfLenS = abs(along) * p2.half_y + rightAlong * (p2.half_x or 0.9)
       local olr = sqrt(p2.dir_right.x * p2.dir_right.x + p2.dir_right.y * p2.dir_right.y)
@@ -539,6 +606,145 @@ local function scanParkedCars(props)
   end
   S.lastParked = parked
   return parked
+end
+
+local function quatForwardXY(q)
+  if type(q) ~= 'table' then return nil end
+  local x, y, z, w = q.x or 0, q.y or 0, q.z or 0, q.w or 1
+  local tx, ty, tz = -2 * z, 0, 2 * x
+  local cx = y * tz - z * ty
+  local cy = z * tx - x * tz
+  local vx, vy = w * tx + cx, 1 + w * ty + cy
+  local len = sqrt(vx * vx + vy * vy)
+  if len < 1e-4 then return nil end
+  return vx / len, vy / len
+end
+
+local function spotLongAxis(rot)
+  if rot and type(vec3) == 'function' then
+    local ok, v = pcall(function() return rot * vec3(0, 1, 0) end)
+    if ok and v and tonumber(v.x) and tonumber(v.y) then
+      local len = sqrt(v.x * v.x + v.y * v.y)
+      if len > 1e-4 then return v.x / len, v.y / len end
+    end
+  end
+  return quatForwardXY(rot)
+end
+
+local function boxOccupied(cx, cy, ax, ay, halfL, halfW, parked, myId, claimed)
+  if claimed and claimed ~= myId and claimed ~= 0 then return true end
+  local rx, ry = ay, -ax
+  for _, car in ipairs(parked or {}) do
+    if car.wx and car.id ~= myId then
+      local dx, dy = car.wx - cx, car.wy - cy
+      if abs(dx * ax + dy * ay) < halfL + 0.45 and abs(dx * rx + dy * ry) < halfW + 0.35 then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+-- Official map stalls (the rectangles the game parks traffic in). Painted
+-- bay lines on BeamNG levels live in this data, not as loose Decal objects.
+local function readMapBoxes(props, parked)
+  local frame = makeFrame(props)
+  local boxes = {}
+  if not frame or not props.center_pos then return boxes end
+  local sites = nil
+  pcall(function()
+    if gameplay_city and gameplay_city.getSites then sites = gameplay_city.getSites() end
+    if (not sites or not sites.parkingSpots) and gameplay_parking and gameplay_parking.getParkingSpots then
+      local spots = gameplay_parking.getParkingSpots()
+      if spots then sites = { parkingSpots = spots, getRadialParkingSpots = spots.getRadialParkingSpots } end
+    end
+  end)
+  if not sites then return boxes end
+  local raw = nil
+  pcall(function()
+    if sites.getRadialParkingSpots and props.center_pos then
+      raw = sites:getRadialParkingSpots(props.center_pos, 0, 40)
+    end
+  end)
+  local function push(ps)
+    if not ps or not ps.pos or not ps.scl then return end
+    if ps.isMultiSpot and ps.multiSpotData and (ps.multiSpotData.spotAmount or 1) > 1 then return end
+    local px, py = tonumber(ps.pos.x), tonumber(ps.pos.y)
+    if not px or not py then return end
+    local dx, dy = px - props.center_pos.x, py - props.center_pos.y
+    if dx * dx + dy * dy > 40 * 40 then return end
+    local ax, ay = spotLongAxis(ps.rot)
+    if not ax then return end
+    local spanX, spanY = abs(tonumber(ps.scl.x) or 0), abs(tonumber(ps.scl.y) or 0)
+    local width, length = spanX, spanY
+    if length < width then width, length = length, width end
+    if length < 3.6 or width < 1.7 then return end
+    local s, t = worldToFrame(frame, px, py)
+    local axisS = ax * frame.fx + ay * frame.fy
+    local axisT = ax * frame.rx + ay * frame.ry
+    local heading = atan2(ay, ax)
+    local claimed = ps.vehicle
+    boxes[#boxes + 1] = {
+      s = s, t = t, axisS = axisS, axisT = axisT,
+      width = width, length = length,
+      occupied = boxOccupied(px, py, ax, ay, length * 0.5, width * 0.5, parked, props.id, claimed),
+      wx = px, wy = py, heading = heading, kind = 'marked',
+    }
+  end
+  if type(raw) == 'table' then
+    for _, item in ipairs(raw) do push(item.ps or item) end
+  elseif sites.parkingSpots and type(sites.parkingSpots.sorted) == 'table' then
+    local sorted = sites.parkingSpots.sorted
+    for i = 1, math.min(#sorted, 500) do push(sorted[i]) end
+  end
+  return boxes
+end
+
+local function publishSpotDraw(boxes)
+  local draw = {}
+  for _, box in ipairs(boxes or {}) do
+    draw[#draw + 1] = {
+      wx = box.wx, wy = box.wy, heading = box.heading or 0,
+      len = box.length, wid = box.width,
+      free = not box.occupied, kind = box.kind or 'marked',
+    }
+  end
+  S.lastSpots = draw
+end
+
+local function rememberDock()
+  if not S.finalPose or not S.frame or not S.gap then return end
+  local side = S.gap.sideSign or 1
+  local ax, ay
+  if S.parkType == 'parallel' or not S.finalHeading then
+    ax, ay = S.frame.fx, S.frame.fy
+  else
+    ax, ay = math.cos(S.finalHeading), math.sin(S.finalHeading)
+  end
+  local length = S.gap.depth or S.gap.gapLen or 6
+  local width = S.parkType == 'parallel' and ((S.gap.rowHalfW or 1.1) * 2) or (S.gap.width or 2.5)
+  S.docked = {
+    x = S.finalPose.x, y = S.finalPose.y,
+    ax = ax, ay = ay, sideSign = side,
+    length = length, width = width, type = S.parkType,
+  }
+end
+
+local function dockedSpot(props)
+  local dock = S.docked
+  if not dock or not props or not props.center_pos then return nil end
+  if (props.speed or 0) > 1.2 then return nil end
+  local dx, dy = props.center_pos.x - dock.x, props.center_pos.y - dock.y
+  local along = abs(dx * dock.ax + dy * dock.ay)
+  local rx, ry = dock.ay, -dock.ax
+  local side = abs(dx * rx + dy * ry)
+  if along > dock.length * 0.55 or side > math.max(dock.width, 2.2) * 0.7 then return nil end
+  local frame = makeFrame(props)
+  if not frame then return nil end
+  local s, t = worldToFrame(frame, dock.x, dock.y)
+  local axisS = dock.ax * frame.fx + dock.ay * frame.fy
+  local axisT = dock.ax * frame.rx + dock.ay * frame.ry
+  return boxToSpot(s, t, axisS, axisT, dock.width, dock.length, egoDimensions(props), nil, true)
 end
 
 -- Plan (stage/final poses + arc) from a detected gap ---------------------------
@@ -869,7 +1075,21 @@ local function senseFreeSpaceBay(props, egoLen, egoWid)
     local corrT1 = side * egoWid * 0.5
     for centerS = -2, 24, cell do
       local s0, s1 = centerS - bayW * 0.5, centerS + bayW * 0.5
-      if rectFree(s0, s1, t0, t1, 0.55)
+      local farEdge = abs(t0) > abs(t1) and t0 or t1
+      local outward = farEdge >= 0 and 1 or -1
+      local function bandHit(a0, a1, b0, b1)
+        for ci = math.floor(a0 / cell), math.floor(a1 / cell) do
+          for cj = math.floor(math.min(b0, b1) / cell), math.floor(math.max(b0, b1) / cell) do
+            if grid.obstacle[ci .. ',' .. cj] then return true end
+          end
+        end
+        return false
+      end
+      local pocket = 0
+      if bandHit(s0, s1, farEdge, farEdge + outward * 1.3) then pocket = pocket + 1 end
+      if bandHit(s0 - 1.4, s0 - 0.2, t0, t1) then pocket = pocket + 1 end
+      if bandHit(s1 + 0.2, s1 + 1.4, t0, t1) then pocket = pocket + 1 end
+      if rectFree(s0, s1, t0, t1, 0.55) and pocket >= 2
         and rectFree(s0 - 0.6, s1 + 0.6, math.min(corrT1, nearT), math.max(corrT1, nearT), 0.3) then
         local score = abs(centerS - 5.0)
         if not best or score < best._score then
@@ -931,6 +1151,35 @@ local function detectExitPlan(props)
     return (math.cos(heading) * dx + math.sin(heading) * dy) / dl < 0
   end
 
+  -- The stall we just parked in, so leaving does not depend on neighbours
+  -- still being there.
+  local dock = dockedSpot(props)
+  if dock then
+    local plan = nil
+    if dock.type == 'parallel' then
+      plan = buildPlan(props, dock)
+    else
+      local front = buildPlanBay(props, dock, 'front')
+      local rear = buildPlanBay(props, dock, 'rear')
+      if front and rear then
+        local ef = abs(wrapAngle(heading - front.finalHeading))
+        local er = abs(wrapAngle(heading - rear.finalHeading))
+        plan = er <= ef and rear or front
+      else
+        plan = front or rear
+      end
+    end
+    if plan then
+      local exitPts = reversedPath(plan.arcPoints)
+      return {
+        type = dock.type, frame = frame, gap = dock,
+        arcPoints = exitPts, finalPose = plan.stagePose, stagePose = plan.finalPose,
+        finalHeading = plan.finalHeading, neighbours = plan.neighbours,
+        exitReverse = exitReverseFor(exitPts), wheelbase = plan.wheelbase, radius = plan.radius,
+      }
+    end
+  end
+
   -- Perpendicular/angled bay: ego inside a detected bay rectangle.
   local bay = findBaySpot(parked, egoLen, egoWid)
   if bay then
@@ -963,7 +1212,7 @@ local function detectExitPlan(props)
   for _, sideSign in ipairs({ 1, -1 }) do
     local row = {}
     for _, p in ipairs(parked) do
-      if p.parallel ~= false and p.t * sideSign > 1.2 and p.t * sideSign < 5.5 then
+      if p.parallel ~= false and p.t * sideSign > 1.0 and p.t * sideSign < 9.0 then
         row[#row + 1] = p
       end
     end
@@ -1050,6 +1299,7 @@ end
 -- neighbouring cars / bay geometry). Returns true when a plan was found.
 function M.startExit(veh, props)
   if not veh or not props or M.isActive() then return false end
+  if not M.needsExit(props) then return false end
   local plan = detectExitPlan(props)
   if not plan then return false end
   S.veh = veh
@@ -1134,6 +1384,37 @@ local function updateDebugNums(props)
   S.egoNums = nums
 end
 
+function M.needsExit(props)
+  if not props or not props.center_pos or (props.speed or 0) > 1.2 then return false end
+  if dockedSpot(props) then return true end
+  local plan = detectExitPlan(props)
+  if not plan or not plan.frame or not plan.gap then return false end
+  local s, t = worldToFrame(plan.frame, props.center_pos.x, props.center_pos.y)
+  local centerS = plan.gap.centerS or s
+  local centerT = plan.gap.finalT or plan.gap.rowT or t
+  -- Beside a gap, out on the road, is a place to park into. Only a car
+  -- already sitting in the stall should leave it.
+  return abs(s - centerS) < 2.2 and abs(t - centerT) < 2.2
+end
+
+function M.refreshDebug(props)
+  local now = os.clock()
+  if now - (S.debugAt or 0) < 0.25 then return end
+  S.debugAt = now
+  if not props or not props.center_pos then return end
+  updateDebugNums(props)
+  local parked = scanParkedCars(props)
+  publishSpotDraw(readMapBoxes(props, parked))
+  if S.state == STATE.IDLE or S.state == STATE.ABORTED then
+    local freeCount = 0
+    for _, box in ipairs(S.lastSpots or {}) do
+      if box.free then freeCount = freeCount + 1 end
+    end
+    S.status = string.format('Park assist idle: %d cars, %d marked, %d free',
+      #(parked or {}), #(S.lastSpots or {}), freeCount)
+  end
+end
+
 function M.getDebugData()
   local data = {
     state = S.state,
@@ -1146,6 +1427,7 @@ function M.getDebugData()
     steer = S.lastSteer or 0,
     targetSpeed = S.lastTargetSpeed or 0,
     parked = S.lastParked or {},
+    spots = S.lastSpots or {},
     arc = S.arcPoints or {},
     nums = {},
   }
@@ -1270,7 +1552,7 @@ function M.update(dt, veh, props)
   dt = dt or 0
   S.phaseTimer = S.phaseTimer + dt
   S.totalTimer = S.totalTimer + dt
-  if S.phaseTimer > PHASE_TIMEOUT or S.totalTimer > TOTAL_TIMEOUT then
+  if S.state ~= STATE.SCANNING and (S.phaseTimer > PHASE_TIMEOUT or S.totalTimer > TOTAL_TIMEOUT) then
     fail('timeout')
     return 0, S.status
   end
@@ -1291,50 +1573,60 @@ function M.update(dt, veh, props)
 
   if S.state == STATE.SCANNING then
     if speed > SCAN_SPEED_MAX then
-      S.status = 'Parallel parking scan: drive slower than 20 km/h...'
+      S.status = 'Auto park: drive slower than 20 km/h to search'
       return 0, S.status
     end
     S.scanTimer = S.scanTimer + dt
     if S.scanTimer < 0.25 then return 0, S.status end
     S.scanTimer = 0
     local parked = scanParkedCars(props)
+    local boxes = readMapBoxes(props, parked)
+    publishSpotDraw(boxes)
+    local candidates = rankedBoxSpots(boxes, egoLen, egoWid)
     local gap = findParallelGap(parked, egoLen)
     if gap then gap.type = 'parallel' end
     local bay = findBaySpot(parked, egoLen, egoWid)
+    if gap then candidates[#candidates + 1] = gap end
+    if bay then candidates[#candidates + 1] = bay end
+    local decal = findDecalBay(props, egoLen, egoWid)
+    if decal then candidates[#candidates + 1] = decal end
+    local freeSpace = senseFreeSpaceBay(props, egoLen, egoWid)
+    if freeSpace then candidates[#candidates + 1] = freeSpace end
+    table.sort(candidates, function(a, b)
+      local function score(spot)
+        if spot._score then return spot._score end
+        local center = spot.centerS or (((spot.gapSMin or 0) + (spot.gapSMax or 0)) * 0.5)
+        return abs(center - 5)
+      end
+      return score(a) < score(b)
+    end)
     local spot = nil
-    if gap and bay then
-      local gapCenter = (gap.gapSMin + gap.gapSMax) * 0.5
-      spot = abs(gapCenter - 3.0) <= abs(bay.centerS - 3.0) and gap or bay
-    else
-      spot = gap or bay
+    for i = 1, math.min(#candidates, 12) do
+      if planFromSpot(props, candidates[i]) then
+        spot = candidates[i]
+        break
+      end
     end
-    if not spot then
-      -- No neighbour-defined space: painted markings on a lot, then
-      -- lidar free-space (empty lot / roadside lay-by).
-      spot = findDecalBay(props, egoLen, egoWid)
-      if spot then logMsg('I', 'Auto park: marked bay found (decal lines)') end
-    end
-    if not spot then
-      spot = senseFreeSpaceBay(props, egoLen, egoWid)
-      if spot then logMsg('I', 'Auto park: free-space bay found (lidar)') end
+    local freeCount = 0
+    for _, box in ipairs(boxes) do
+      if not box.occupied then freeCount = freeCount + 1 end
     end
     if spot then
-      if planFromSpot(props, spot) then
-        S.state = STATE.POSITIONING
-        S.phaseTimer = 0
-        local sideName = spot.sideSign > 0 and 'right' or 'left'
-        local typeName = spot.type == 'parallel' and 'Parallel'
-          or (spot.type == 'perpendicular' and 'Perpendicular' or 'Angled')
-        S.status = string.format('%s parking spot found (%s side) - positioning...', typeName, sideName)
-        logMsg('I', string.format('Auto park: %s spot %.1f m on %s side',
-          spot.type, spot.gapLen or spot.width or 0, sideName))
-        takeControl(veh)
-        if ui_message then
-          ui_message(typeName .. ' parking spot found - Auto Park Assist taking over')
-        end
+      S.state = STATE.POSITIONING
+      S.phaseTimer = 0
+      local sideName = spot.sideSign > 0 and 'right' or 'left'
+      local typeName = spot.type == 'parallel' and 'Parallel'
+        or (spot.type == 'perpendicular' and 'Perpendicular' or 'Angled')
+      S.status = string.format('%s parking spot found (%s side) - positioning...', typeName, sideName)
+      logMsg('I', string.format('Auto park: %s spot %.1f m on %s side',
+        spot.type, spot.gapLen or spot.width or 0, sideName))
+      takeControl(veh)
+      if ui_message then
+        ui_message(typeName .. ' parking spot found - Auto Park Assist taking over')
       end
     else
-      S.status = 'Scanning for a parking spot...'
+      S.status = string.format('Scanning: %d parked cars, %d marked stalls, %d free',
+        #parked, #boxes, freeCount)
     end
     return 0, S.status
   end
@@ -1468,6 +1760,7 @@ function M.update(dt, veh, props)
       stopDrive(veh, 0.7)
       if speed < 0.2 then setGear(veh, 0) end
       S.state = STATE.COMPLETE
+      S.docked = nil
       S.status = 'Exited parking spot'
       logMsg('I', 'Auto park: exit complete')
       if ui_message then ui_message('Auto Park Assist: exited parking spot') end
@@ -1492,6 +1785,7 @@ function M.update(dt, veh, props)
       stopDrive(veh, 0.7)
       if speed < 0.2 then setGear(veh, 0) end
       S.state = STATE.COMPLETE
+      rememberDock()
       local typeName = S.parkType == 'parallel' and 'Parallel parking'
         or (S.parkType == 'perpendicular' and 'Perpendicular parking' or 'Angled parking')
       S.status = typeName .. ' complete!'
@@ -1524,5 +1818,7 @@ M._obbOverlap = obbOverlap
 M._purePursuitSteerInput = purePursuitSteerInput
 M._buildPlan = buildPlan
 M._scanParkedCars = scanParkedCars
+M._boxToSpot = boxToSpot
+M._bestBoxSpot = bestBoxSpot
 
 return M

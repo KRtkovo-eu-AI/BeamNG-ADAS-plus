@@ -1680,10 +1680,26 @@ local function toggleAutopilotSystem()
     return
   end
 
+  local parkProps = extra_utils.getVehicleProperties(veh)
+  local leaveSpot = M._park and M._park.needsExit and parkProps and M._park.needsExit(parkProps)
+  if leaveSpot then
+    local leaveRoute = (M._autopilotAssist and M._autopilotAssist.buildRouteWpList
+      and M._autopilotAssist.buildRouteWpList()) or { target }
+    if not leaveRoute or #leaveRoute == 0 then leaveRoute = { target } end
+    M._park_pending_route = leaveRoute
+    M._park_enabled = true
+    if M._park.startExit(veh, parkProps) then
+      ui_message("Auto Park Assist: leaving the spot, then following the route")
+      return
+    end
+    M._park_pending_route = nil
+    M._park_enabled = false
+  end
+
   -- Never set off against the route direction: the manual AI's first leg
   -- has no wrong-way penalty, so refuse to engage while facing opposite
   -- to the planned route and let the driver turn around first.
-  if M._autopilotAssist and M._autopilotAssist.checkEngageAlignment then
+  if not leaveSpot and M._autopilotAssist and M._autopilotAssist.checkEngageAlignment then
     local ok, alignment = pcall(M._autopilotAssist.checkEngageAlignment, veh)
     if ok and alignment ~= nil and alignment < -0.2 then
       ui_message("Autopilot unavailable: vehicle facing opposite to the route - turn around first")
@@ -2447,6 +2463,11 @@ end
 
 -- Parallel parking debug data for the park debug UI app
 M.getParkAssistData = function()
+  if M._park and M._park.refreshDebug and be and be.getPlayerVehicle then
+    local veh = be:getPlayerVehicle(0)
+    local props = veh and extra_utils.getVehicleProperties(veh)
+    if props then pcall(M._park.refreshDebug, props) end
+  end
   if M._park and M._park.getDebugData then
     local ok, data = pcall(M._park.getDebugData)
     if ok and type(data) == 'table' then return data end
@@ -3685,7 +3706,18 @@ local function onUpdate(dt)
     M._park.update(dt, my_veh, veh_props)
     local parkState = M._park.getState()
     if parkState == 'complete' or parkState == 'aborted' then
-      M._park_enabled = false
+      if parkState == 'complete' and M._park_pending_route then
+        local pendingRoute = M._park_pending_route
+        M._park_pending_route = nil
+        M._park_enabled = false
+        autopilotEngage(pendingRoute, "Autopilot engaged")
+      else
+        if parkState == 'aborted' and M._park_pending_route then
+          ui_message("Auto Park Assist could not leave the spot")
+        end
+        M._park_pending_route = nil
+        M._park_enabled = false
+      end
     end
   end
 
