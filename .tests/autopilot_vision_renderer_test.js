@@ -394,8 +394,20 @@ for (const file of rendererFiles) {
       `${file} positions the 3D model at the vehicle's forward distance`);
     assert.equal(trafficFrame.vehicles[0].len, 4.5,
       `${file} scales the 3D model from live vehicle dimensions`);
+    assert.equal(trafficFrame.vehicles[0].kind, 'car',
+      `${file} keeps the passenger-car mesh when a vehicle has no BeamNG category`);
     assert.equal(Object.prototype.hasOwnProperty.call(trafficFrame.vehicles[0], 'color'), false,
       `${file} does not pass the game's paint color into 3D traffic rendering`);
+    const categorized = renderFixture(file, {
+      vision_pose: pose,
+      nearby_vehicles: [{id: 'citybus', x: 2, y: 30, z: 1.6,
+        heading: 1, hl: 0, len: 12, wid: 2.5, hei: 3.2, kind: 'bus'}]
+    });
+    const busFrame = categorized.trafficFrames[categorized.trafficFrames.length - 1];
+    assert.equal(busFrame.vehicles[0].kind, 'bus',
+      `${file} forwards the BeamNG vehicle category to the mesh renderer`);
+    assert.equal(busFrame.vehicles[0].len, 12,
+      `${file} keeps a bus-length vehicle at its real size`);
   } else {
     assert.ok(oncoming.fills.includes('#e3e4d7'),
       `${file} keeps front lights on for oncoming traffic vehicles`);
@@ -592,6 +604,12 @@ assert.match(activeRendererSource, /trafficRenderer\.render\(vehicles, view\.dpr
   'the active renderer sends filtered vehicle poses into the software model renderer');
 assert.match(trafficRendererSource, /assets\/ferrari\.glb/,
   'the Canvas2D renderer loads the repository Ferrari model locally');
+assert.match(trafficRendererSource, /buildCategoryModels/,
+  'trucks, buses and the other BeamNG categories have their own meshes');
+assert.match(trafficRendererSource, /kind !== 'car' && categoryModels\[kind\]/,
+  'only passenger cars keep the Ferrari mesh');
+assert.match(activeRendererSource, /kind: v\.car\.kind \|\| 'car'/,
+  'the app passes the detected vehicle category into the mesh renderer');
 assert.match(trafficRendererSource, /DRACOLoader\.setDecoderPath/,
   'the 3D renderer configures the included local Draco decoder');
 assert.match(trafficRendererSource, /if \(name === 'body'\) return ROLE\.BODY/,

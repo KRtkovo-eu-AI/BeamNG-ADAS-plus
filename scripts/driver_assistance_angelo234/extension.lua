@@ -97,6 +97,7 @@ M._visionRoadNetwork = loadModule('visionRoadNetwork')
 M._autopilotAssist = loadModule('autopilotAssist')
 M._inputActionRegistration = loadModule('inputActionRegistration')
 M._autopilotVisionVehicleLayer = loadModule('autopilotVisionVehicleLayer')
+M._visionVehicleClass = loadModule('visionVehicleClass')
 
 local first_update = true
 
@@ -2397,7 +2398,8 @@ M.getADASStatus = function()
                lights = oLights,
                brake = oBrake,
                reverse = oReverse,
-               id = other_props.id
+               id = other_props.id,
+               kind = M._visionVehicleClass and M._visionVehicleClass.forJBeam(jbName) or 'car'
             })
           end
         end

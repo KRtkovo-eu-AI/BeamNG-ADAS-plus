@@ -64,7 +64,7 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         trafficRendererLoading = true;
         var script = document.createElement('script');
         script.type = 'module';
-        script.src = '/ui/modules/apps/autopilot_vision/traffic3d.js?v=canvas2d-1';
+        script.src = '/ui/modules/apps/autopilot_vision/traffic3d.js?v=vehicle-kinds-1';
         script.onload = function () {
           trafficRendererLoading = false;
           attachTrafficRenderer(window.ADASTrafficRendererFactory);
@@ -1021,7 +1021,7 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
           vehicles.push({id: v.id, x: v.x, y: v.y, z: v.groundZ, angle: v.angle,
             len: v.car.len, wid: v.car.wid, hei: v.car.hei,
             speed: v.car.speed, lights: v.car.lights, brake: v.car.brake,
-            reverse: v.car.reverse});
+            reverse: v.car.reverse, kind: v.car.kind || 'car'});
         }
         try {
           if (trafficRenderer.render(vehicles, view.dpr) && trafficRenderer.canvas) {
@@ -1455,7 +1455,8 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
               fy: pose.fy * (valid(v.heading) ? v.heading : 1) +
                 pose.ry * (valid(v.hl) ? v.hl : 0),
               len: v.len, wid: v.wid, hei: v.hei, speed: v.speed,
-              lights: !!v.lights, brake: !!v.brake, reverse: !!v.reverse
+              lights: !!v.lights, brake: !!v.brake, reverse: !!v.reverse,
+              kind: typeof v.kind === 'string' && v.kind ? v.kind : 'car'
             };
           }
         }

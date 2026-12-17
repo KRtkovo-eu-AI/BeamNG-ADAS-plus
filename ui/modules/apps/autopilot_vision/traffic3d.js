@@ -1,6 +1,7 @@
 import * as THREE from './vendor/three.module.js';
 import { GLTFLoader } from './vendor/GLTFLoader.js';
 import { DRACOLoader } from './vendor/DRACOLoader.js';
+import { buildCategoryModels } from './trafficShapes.js';
 
 const APP_PATH = '/ui/modules/apps/autopilot_vision/';
 const MODEL_URL = APP_PATH + 'assets/ferrari.glb';
@@ -211,9 +212,9 @@ function makePalette(vehicle) {
 }
 
 function drawVehicle(context, vehicle, template, projected, settings) {
-  const length = clamp(finite(vehicle.len, 4.5), 2.3, 12);
-  const carWidth = clamp(finite(vehicle.wid, 1.9), 1.1, 3.2);
-  const carHeight = clamp(finite(vehicle.hei, 1.5), 1.15, 3.2);
+  const length = clamp(finite(vehicle.len, 4.5), 1.6, 30);
+  const carWidth = clamp(finite(vehicle.wid, 1.9), 0.7, 16);
+  const carHeight = clamp(finite(vehicle.hei, 1.5), 0.7, 6);
   const x = finite(vehicle.x, 0);
   const forward = finite(vehicle.y, 0);
   const groundZ = finite(vehicle.z, 0);
@@ -351,19 +352,32 @@ function createTrafficRenderer(options) {
   const context = canvas.getContext('2d');
   if (!context) throw new Error('BeamNG CEF could not create the traffic Canvas2D context');
 
-  let template = null;
-  let projected = null;
-  let loadError = null;
+  const categoryModels = buildCategoryModels();
+  let carTemplate = null;
+  const projectedByKind = {};
   let disposed = false;
   let lastRenderAt = 0;
   let lastFrameVisible = false;
+  function projectedFor(kind, model) {
+    const needed = model.triangleCount * 6;
+    const current = projectedByKind[kind];
+    if (current && current.length >= needed) return current;
+    const buffer = new Float32Array(needed);
+    projectedByKind[kind] = buffer;
+    return buffer;
+  }
+  function modelFor(vehicle) {
+    const kind = vehicle && typeof vehicle.kind === 'string' ? vehicle.kind : 'car';
+    if (kind !== 'car' && categoryModels[kind]) return {kind, template: categoryModels[kind]};
+    if (carTemplate) return {kind: 'car', template: carTemplate};
+    return null;
+  }
   loadCarModel().then(value => {
     if (disposed) return;
-    template = value;
-    projected = new Float32Array(template.triangleCount * 6);
-    canvas._adasTriangleCount = template.triangleCount;
+    carTemplate = value;
+    projectedFor('car', value);
+    canvas._adasTriangleCount = value.triangleCount;
   }).catch(error => {
-    loadError = error;
     if (window.console && window.console.error) {
       window.console.error('Autopilot Vision could not load the local Ferrari GLB', error);
     }
@@ -372,13 +386,14 @@ function createTrafficRenderer(options) {
   return {
     canvas,
     render(vehicles) {
-      if (disposed || loadError) return false;
+      if (disposed) return false;
       if (!vehicles || !vehicles.length) {
         context.clearRect(0, 0, settings.width, settings.height);
         lastFrameVisible = false;
         return false;
       }
-      if (!template || !projected) return false;
+      const ready = vehicles.some(vehicle => modelFor(vehicle));
+      if (!ready) return false;
 
       const now = typeof performance !== 'undefined' && performance.now
         ? performance.now() : Date.now();
@@ -389,7 +404,10 @@ function createTrafficRenderer(options) {
       const ordered = vehicles.slice().sort((a, b) => finite(b.y, 0) - finite(a.y, 0));
       lastFrameVisible = false;
       for (let i = 0; i < ordered.length; i++) {
-        if (drawVehicle(context, ordered[i], template, projected, settings)) {
+        const model = modelFor(ordered[i]);
+        if (!model) continue;
+        if (drawVehicle(context, ordered[i], model.template,
+          projectedFor(model.kind, model.template), settings)) {
           lastFrameVisible = true;
         }
       }
@@ -398,8 +416,7 @@ function createTrafficRenderer(options) {
     dispose() {
       if (disposed) return;
       disposed = true;
-      template = null;
-      projected = null;
+      carTemplate = null;
       context.clearRect(0, 0, settings.width, settings.height);
     }
   };
