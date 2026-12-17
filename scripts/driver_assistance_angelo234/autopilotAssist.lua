@@ -269,6 +269,168 @@ local function curbSideSign()
   return 1
 end
 
+-- Distance from a point to the route polyline (pure): returns unsigned
+-- distance, signed lateral offset (positive = right of the route
+-- direction) and the arc length at the nearest point.
+local function routeLateral(points, cum, px, py)
+  if not points or #points == 0 or not isNum(px) or not isNum(py) then return nil end
+  if #points == 1 then
+    local dx, dy = px - points[1].x, py - points[1].y
+    return sqrt(dx * dx + dy * dy), 0, 0
+  end
+  local bestDist2, bestSigned, bestArc = nil, 0, 0
+  for i = 1, #points - 1 do
+    local ax, ay = points[i].x, points[i].y
+    local vx, vy = points[i + 1].x - ax, points[i + 1].y - ay
+    local len2 = vx * vx + vy * vy
+    local t = 0
+    if len2 > 1e-9 then
+      t = clamp(((px - ax) * vx + (py - ay) * vy) / len2, 0, 1)
+    end
+    local cx, cy = ax + vx * t, ay + vy * t
+    local rx, ry = px - cx, py - cy
+    local dist2 = rx * rx + ry * ry
+    if bestDist2 == nil or dist2 < bestDist2 then
+      local segLen = sqrt(len2)
+      local signed = 0
+      if segLen > 1e-9 then
+        -- signed lateral to the right of the segment direction: rel . (dy,-dx)/len
+        signed = (rx * vy - ry * vx) / segLen
+      end
+      bestDist2, bestSigned = dist2, signed
+      bestArc = (cum and cum[i] or 0) + t * segLen
+    end
+  end
+  return sqrt(bestDist2), bestSigned, bestArc
+end
+
+local function pointSegmentDistance(ax, ay, bx, by, px, py)
+  local vx, vy = bx - ax, by - ay
+  local len2 = vx * vx + vy * vy
+  local t = 0
+  if len2 > 1e-9 then
+    t = clamp(((px - ax) * vx + (py - ay) * vy) / len2, 0, 1)
+  end
+  local dx, dy = px - (ax + vx * t), py - (ay + vy * t)
+  return sqrt(dx * dx + dy * dy)
+end
+
+-- Plan an off-road escape back onto the route (pure): candidate rejoin
+-- points ahead of the nearest route point are scored by heading deviation
+-- and checked against vehicle obstacles (corridor distance) and ray hits
+-- (clearance along the bearing). Returns {point, speed, dir} for the best
+-- clear candidate, or nil when every candidate is blocked.
+local function planOffRoadEscape(px, py, hx, hy, points, cum, nearestArc, latAbs, obstacles, rays)
+  if not points or #points < 2 or not cum then return nil end
+  local hl = sqrt(hx * hx + hy * hy)
+  if hl < 1e-6 then return nil end
+  hx, hy = hx / hl, hy / hl
+  local total = cum[#cum]
+  local baseLead = max(14, (latAbs or 0) * 1.15)
+  local best = nil
+  local bestShallow = nil
+  for _, extra in ipairs({ 0, 10, 22, 38 }) do
+    local arc = nearestArc + baseLead + extra
+    if arc > total then arc = total end
+    local cand = pointAtDistance(points, cum, arc)
+    if cand then
+      local tx, ty = cand.x - px, cand.y - py
+      local distToCand = sqrt(tx * tx + ty * ty)
+      if distToCand > 1e-6 then
+        local ux, uy = tx / distToCand, ty / distToCand
+        local cross = hx * uy - hy * ux
+        local dot = hx * ux + hy * uy
+        local angDeg = atan2(cross, dot) * 180 / math.pi
+        local clear = true
+        if obstacles then
+          for _, ob in ipairs(obstacles) do
+            if pointSegmentDistance(px, py, cand.x, cand.y, ob.x, ob.y) <= (ob.radius or 1.5) + 1.7 then
+              clear = false
+              break
+            end
+          end
+        end
+        local rayMin = nil
+        if rays then
+          rayMin = 25
+          for _, ray in ipairs(rays) do
+            if abs(ray.angle - angDeg) <= 18 and ray.dist < rayMin then
+              rayMin = ray.dist
+            end
+          end
+          -- rayMin == 25 is the scan limit (no hit found), not an obstacle:
+          -- it verifies the first 25 m towards the candidate; the escape
+          -- is replanned every update as the vehicle advances.
+          if rayMin < 25 and rayMin <= distToCand + 2 then clear = false end
+        end
+        if clear then
+          local dir = 0
+          if cross > 0.18 then dir = -1 elseif cross < -0.18 then dir = 1 end
+          local spd = 3.2
+          if rayMin ~= nil then
+            if rayMin < 12 then spd = 1.8 elseif rayMin < 20 then spd = 2.6 end
+          end
+          local candidate = {
+            point = { x = cand.x, y = cand.y, z = cand.z or 0 },
+            speed = spd, dir = dir, angDeg = angDeg,
+          }
+          -- Candidates are generated nearest-first. The first clear one at a
+          -- shallow heading deviation is the natural rejoin point; farther
+          -- points only win when every nearer option needs a sharp turn.
+          if not bestShallow and abs(angDeg) <= 60 then
+            bestShallow = candidate
+          end
+          local score = abs(angDeg) * 2 + distToCand * 0.05
+          candidate.score = score
+          if not best or score < best.score then best = candidate end
+        end
+      end
+    end
+    if arc >= total then break end
+  end
+  return bestShallow or best
+end
+
+-- Fan of clearance rays around the vehicle heading (GE castRay when
+-- available; ctx.castRay may be injected by the caller/tests). Returns
+-- {{angle=<deg, + = left>, dist=<m>}} or nil when no raycast is available.
+local function scanOffRoadRays(ctx, props, maxDist)
+  local cast = (ctx and ctx.castRay) or rawget(_G, 'castRay')
+  if type(cast) ~= 'function' or not props or not props.center_pos or not props.dir then
+    return nil
+  end
+  local fl = sqrt(props.dir.x * props.dir.x + props.dir.y * props.dir.y)
+  if fl < 1e-6 then return nil end
+  local fx, fy = props.dir.x / fl, props.dir.y / fl
+  local halfLen = tonumber(props.half_y) or 2.2
+  local ox = props.center_pos.x + fx * halfLen
+  local oy = props.center_pos.y + fy * halfLen
+  local oz = (props.center_pos.z or 0) + 0.8
+  local rays = {}
+  for _, deg in ipairs({ -60, -40, -20, 0, 20, 40, 60 }) do
+    local a = deg * math.pi / 180
+    local ca, sa = math.cos(a), math.sin(a)
+    local dx, dy = fx * ca - fy * sa, fx * sa + fy * ca
+    local origin, dest = nil, nil
+    if type(vec3) == 'function' then
+      local okO, vo = pcall(vec3, ox, oy, oz)
+      local okD, vd = pcall(vec3, ox + dx * maxDist, oy + dy * maxDist, oz)
+      if okO and okD then origin, dest = vo, vd end
+    end
+    if not origin then
+      origin = { x = ox, y = oy, z = oz }
+      dest = { x = ox + dx * maxDist, y = oy + dy * maxDist, z = oz }
+    end
+    local dist = maxDist
+    local ok, hit = pcall(cast, origin, dest, true, true)
+    if ok and type(hit) == 'table' and isNum(tonumber(hit.dist)) then
+      dist = min(maxDist, tonumber(hit.dist))
+    end
+    rays[#rays + 1] = { angle = deg, dist = dist }
+  end
+  return rays
+end
+
 -- Approximate road half width at a position from the closest road node's
 -- radius (BeamNG graph nodes carry the road radius); nil when unavailable
 -- (tests, off-network positions), caller falls back to a fixed offset.
@@ -722,13 +884,18 @@ end
 M.buildRouteWpList = buildRouteWpList
 
 -- Alignment of the vehicle heading with the planned route (used before
--- engaging). Returns nil when it cannot be determined.
+-- engaging). Returns nil when it cannot be determined. A vehicle well off
+-- the route (yard/parking area) may legitimately face away from it while
+-- Autopilot manoeuvres back to the road, so engagement is allowed there;
+-- the off-road escape planner in update() takes over from that point.
 function M.checkEngageAlignment(veh)
   if not veh then return nil end
   local props = extra_utils.getVehicleProperties and extra_utils.getVehicleProperties(veh)
   if not props or not props.dir or not props.center_pos then return nil end
   local route = analyzeRoute()
   if not route or not route.points then return nil end
+  local latAbs = routeLateral(route.points, route.cum, props.center_pos.x, props.center_pos.y)
+  if latAbs and latAbs > 4.5 then return 1 end
   return routeAlignment(props.dir.x, props.dir.y, props.center_pos.x, props.center_pos.y,
     route.points, route.cum, 20)
 end
@@ -1227,6 +1394,79 @@ function M.update(dt, ctx)
 
   local speed = (props and props.speed) or 0
 
+  -- Off-road escape -----------------------------------------------------------
+  -- When the vehicle is well off the planned route (yard, parking lot, ...),
+  -- do not let the base AI cut straight back to its first waypoint through
+  -- whatever stands in the way. Plan a clear rejoin point ahead on the
+  -- route using a ray-cast clearance fan plus detected vehicles, signal
+  -- towards it, and let the extension drive there at creep speed. When no
+  -- candidate is clear, hold still instead of driving into the obstacle.
+  local offRoadActive = false
+  local offRoadPoint = nil
+  local offRoadSpeed = nil
+  local offRoadDir = 0
+  local offRoadBlocked = false
+  if route and route.points and #route.points >= 2 and props and props.center_pos
+    and props.dir then
+    local latAbs, latSigned, nearestArc = routeLateral(
+      route.points, route.cum, props.center_pos.x, props.center_pos.y)
+    decision.routeLatDist = latSigned
+    local endPos = route.lastWpPos or route.exact
+    local nearDestination = false
+    if endPos then
+      local edx = endPos.x - props.center_pos.x
+      local edy = endPos.y - props.center_pos.y
+      nearDestination = sqrt(edx * edx + edy * edy) <= 45
+    end
+    if latAbs and latAbs > 4.5 and not nearDestination then
+      local obstacles = {}
+      local seenObs = {}
+      local front = ctx.frontData
+      if type(front) == 'table' then
+        for _, slot in ipairs({ 2, 3 }) do
+          local detections = front[slot]
+          if type(detections) == 'table' then
+            for _, d in ipairs(detections) do
+              local op = type(d) == 'table' and d.other_veh_props or nil
+              if op and op.center_pos then
+                local oid = op.id or string.format('%.0f,%.0f', op.center_pos.x, op.center_pos.y)
+                if oid == nil or not seenObs[oid] then
+                  if oid ~= nil then seenObs[oid] = true end
+                  local odx = op.center_pos.x - props.center_pos.x
+                  local ody = op.center_pos.y - props.center_pos.y
+                  if odx * odx + ody * ody < 1600 then
+                    obstacles[#obstacles + 1] = {
+                      x = op.center_pos.x, y = op.center_pos.y,
+                      radius = sqrt((tonumber(op.half_x) or 0.9) ^ 2
+                        + (tonumber(op.half_y) or 2.2) ^ 2),
+                    }
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      local rays = scanOffRoadRays(ctx, props, 25)
+      local plan = planOffRoadEscape(props.center_pos.x, props.center_pos.y,
+        props.dir.x, props.dir.y, route.points, route.cum, nearestArc,
+        latAbs, obstacles, rays)
+      offRoadActive = true
+      if plan then
+        offRoadPoint = plan.point
+        offRoadSpeed = plan.speed
+        offRoadDir = plan.dir
+      else
+        offRoadBlocked = true
+        decision.hold = true
+      end
+    end
+  end
+  decision.offRoad = offRoadActive or nil
+  decision.offRoadPoint = offRoadPoint
+  decision.offRoadSpeed = offRoadSpeed
+  decision.offRoadBlocked = offRoadBlocked or nil
+
   -- Wrong-way watchdog --------------------------------------------------------
   -- Compare the heading with the route direction ahead; sustained driving
   -- against the planned (legal) route must never happen.
@@ -1234,7 +1474,11 @@ function M.update(dt, ctx)
     decision.alignment = routeAlignment(props.dir.x, props.dir.y,
       props.center_pos.x, props.center_pos.y, route.points, route.cum, 20)
   end
-  S.wrongWayTimer, decision.wrongWay = wrongWayStep(S.wrongWayTimer, decision.alignment, speed, stepDt)
+  -- While escaping off-road back to the route the vehicle may legitimately
+  -- face against the route direction ahead (turning around in a yard), so
+  -- the wrong-way watchdog stays silent during the escape manoeuvre.
+  S.wrongWayTimer, decision.wrongWay = wrongWayStep(S.wrongWayTimer,
+    offRoadActive and nil or decision.alignment, speed, stepDt)
 
   -- Weather ---------------------------------------------------------------
   local weather = readWeather()
@@ -1479,9 +1723,12 @@ function M.update(dt, ctx)
     S.laneChangeSignal = nil
   end
   -- Pulling over outranks both lane-change and turn signals: the car is
-  -- moving towards the curb now, so signal towards the curb.
+  -- moving towards the curb now, so signal towards the curb. An off-road
+  -- escape likewise outranks them while it moves towards its rejoin point.
   if pullOverActive then
     finalBlinkerDir = pullOverCurbDir
+  elseif offRoadActive and offRoadDir ~= 0 then
+    finalBlinkerDir = offRoadDir
   end
   decision.pullOver = pullOverActive or nil
   decision.pullOverPoint = pullOverPoint
@@ -1546,7 +1793,7 @@ function M.update(dt, ctx)
   if route and props and props.center_pos and props.dir
     and isNum(decision.remaining) and decision.remaining > 10
     and distToLastWp > 10 and not decision.routeDone and not decision.hold
-    and not decision.signalStopActive and not pullOverActive
+    and not decision.signalStopActive and not pullOverActive and not offRoadActive
     and speed < 0.4 then
     if not S.stuck then
       S.stuck = { timer = 0, reverseRequested = false, rerouteRequested = false }
@@ -1654,5 +1901,8 @@ M._laneChangeDir = laneChangeDir
 M._laneChangeManeuverDist = laneChangeManeuverDist
 M._laneChangeSignalDist = laneChangeSignalDist
 M._laneChangeTiming = laneChangeTiming
+M._routeLateral = routeLateral
+M._planOffRoadEscape = planOffRoadEscape
+M._scanOffRoadRays = scanOffRoadRays
 
 return M

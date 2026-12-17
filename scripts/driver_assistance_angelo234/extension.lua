@@ -1158,6 +1158,7 @@ local function autopilotEngage(wpList, announce)
   autopilot_state.stuckRerouteTried = false
   autopilot_state.wasNudging = false
   autopilot_state.wasPullingOver = false
+  autopilot_state.wasEscapingOffRoad = false
   autopilot_state.reverseManeuver = nil
   autopilot_state.signalQueueAvoidCarsOff = false
   autopilot_state.laneChange = nil
@@ -1208,6 +1209,7 @@ autopilot_state.disengage = function(message)
   autopilot_state.stuckRerouteTried = false
   autopilot_state.wasNudging = false
   autopilot_state.wasPullingOver = false
+  autopilot_state.wasEscapingOffRoad = false
   autopilot_state.lcSubsystem = false
   autopilot_state.signalQueueAvoidCarsOff = false
   autopilot_state.laneChange = nil
@@ -1522,6 +1524,29 @@ if electrics then electrics.values.throttleOverride = 0; electrics.values.brakeO
     ui_message("Autopilot: reversing to free space")
     return
   end
+  -- Off-road escape (assist decides, extension acts): drive to the planned
+  -- rejoin point on the route at creep speed via a slot traffic target.
+  -- This preempts the ordinary route pursuit/retargeting while the vehicle
+  -- is manoeuvring out of a yard or parking area; when the assist reports
+  -- offRoadBlocked it also sets hold, so applySpeed keeps the car still
+  -- instead of letting the base AI drive into the obstacle.
+  if decision and decision.offRoad and decision.offRoadPoint
+    and not decision.signalStopActive and not decision.hold
+    and not decision.wrongWay then
+    local op = decision.offRoadPoint
+    veh:queueLuaCommand(string.format(
+      "if ai and ai.setSlotTrafficTarget then ai.setSlotTrafficTarget(%f, %f, %f, %f) end",
+      op.x, op.y, op.z or 0, decision.offRoadSpeed or 3))
+    autopilot_state.wasEscapingOffRoad = true
+    return
+  end
+  if autopilot_state.wasEscapingOffRoad
+    and not (decision and decision.offRoad) then
+    -- Back on the route (or the route was cleared): re-engage it normally.
+    autopilot_state.wasEscapingOffRoad = false
+    autopilot_state.routeKey = nil
+  end
+
   if decision and decision.stuckPhase == 'nudge' and decision.escapePoint
     and not decision.wrongWay and (decision.alignment == nil or decision.alignment > -0.2) then
     local ep = decision.escapePoint

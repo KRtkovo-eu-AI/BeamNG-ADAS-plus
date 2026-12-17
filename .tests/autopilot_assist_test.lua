@@ -1006,3 +1006,81 @@ describe('autopilotAssist green signal reporting', function()
     expect(queue.vehicleId).toEqual(2)
   end)
 end)
+
+describe('autopilotAssist off-road escape', function()
+  local function straightRoute()
+    local path = {}
+    for i = 0, 12 do path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 } } end
+    path[1].distToTarget = 240
+    return { routePlanner = { path = path } }
+  end
+
+  it('measures signed lateral distance and chooses a clear rejoin point', function()
+    local m = load({ groundMarkers = straightRoute() })
+    local p = pts({ { 0, 0 }, { 50, 0 }, { 100, 0 } })
+    local cum = m._cumulativeDistances(p)
+    local distRight, signedRight = m._routeLateral(p, cum, 25, -10)
+    expect(distRight).toEqual(10)
+    expect(signedRight).toEqual(10) -- south of an eastbound route is its right side
+    local distLeft, signedLeft = m._routeLateral(p, cum, 25, 10)
+    expect(distLeft).toEqual(10)
+    expect(signedLeft).toEqual(-10)
+
+    local plan = m._planOffRoadEscape(0, -10, 1, 0, p, cum, 0, 10, nil,
+      { { angle = 0, dist = 25 }, { angle = 40, dist = 25 } })
+    expect(plan ~= nil).toEqual(true)
+    expect(math.abs(plan.point.x - 14) < 1e-6).toEqual(true)
+    expect(plan.point.y).toEqual(0)
+    expect(plan.dir).toEqual(-1) -- rejoin point is to the left of the heading
+  end)
+
+  it('rejects a rejoin corridor blocked by a detected vehicle or a close ray hit', function()
+    local m = load({ groundMarkers = straightRoute() })
+    local p = pts({ { 0, 0 }, { 50, 0 }, { 100, 0 } })
+    local cum = m._cumulativeDistances(p)
+    local byVehicle = m._planOffRoadEscape(0, -10, 1, 0, p, cum, 0, 10,
+      { { x = 10, y = -3, radius = 2.4 } },
+      { { angle = 0, dist = 25 }, { angle = 40, dist = 25 } })
+    expect(byVehicle ~= nil).toEqual(true)
+    expect(byVehicle.point.x > 14).toEqual(true) -- first candidate is obstructed; a later one is used
+
+    local byRay = m._planOffRoadEscape(0, -10, 1, 0, p, cum, 0, 10, nil,
+      { { angle = 0, dist = 3 }, { angle = 40, dist = 3 } })
+    expect(byRay).toEqual(nil)
+  end)
+
+  it('plans a signalled creep-speed rejoin and holds still when every candidate is blocked', function()
+    local gm = straightRoute()
+    local clear = load({ groundMarkers = gm })
+    local veh = { queueLuaCommand = function() end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = -10, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 0,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local clearCast = function() return nil end
+    local dec = clear.update(0.15, { veh = veh, props = props, castRay = clearCast })
+    expect(dec.offRoad).toEqual(true)
+    expect(dec.offRoadPoint.x).toEqual(14)
+    expect(dec.offRoadPoint.y).toEqual(0)
+    expect(dec.offRoadSpeed >= 1.5 and dec.offRoadSpeed <= 3.2).toEqual(true)
+    expect(dec.blinker).toEqual(-1)
+    expect(dec.wrongWay).toEqual(false)
+
+    local blocked = load({ groundMarkers = gm })
+    local wallCast = function() return { dist = 3 } end
+    local held = blocked.update(0.15, { veh = veh, props = props, castRay = wallCast })
+    expect(held.offRoad).toEqual(true)
+    expect(held.offRoadBlocked).toEqual(true)
+    expect(held.offRoadPoint).toEqual(nil)
+    expect(held.hold).toEqual(true)
+  end)
+
+  it('allows engaging Autopilot while facing away from the route off-road', function()
+    local m = load({ groundMarkers = straightRoute() })
+    local veh = { props = {
+      center_pos = { x = 0, y = -10, z = 0 }, dir = { x = -1, y = 0, z = 0 },
+    } }
+    expect(m.checkEngageAlignment(veh)).toEqual(1)
+  end)
+end)
