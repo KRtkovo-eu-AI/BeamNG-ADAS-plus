@@ -238,3 +238,17 @@
 .status-warn {
   color: #ff9800;
 }
+
+.status-bad {
+  color: #f44336;
+}
+
+.lane-swatch {
+  text-transform: uppercase;
+  font-weight: bold;
+}
+
+.lane-grey { color: #9e9e9e; }
+.lane-green { color: #4caf50; }
+.lane-yellow { color: #ffeb3b; }
+.lane-red { color: #f44336; }

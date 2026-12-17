@@ -1,6 +1,7 @@
 local M = {}
 
 local logger = require('scripts/driver_assistance_angelo234/logger')
+local behavior = require('scripts/driver_assistance_angelo234/adasBehavior')
 
 
 --Based on US Law (about 500 feet)
@@ -12,6 +13,7 @@ local desired_light_state = nil
 local pending_light_state = nil
 local last_applied_light_state = nil
 local manual_override_state = nil
+local restore_timer = 0
 
 --Called when headlights get turned off by user
 local function onHeadlightsOff()
@@ -75,7 +77,25 @@ local function getClosestVehicle(other_vehs_data)
   return {other_veh, distance}
 end
 
-local function autoHeadlightFunction(veh, vehs_in_front_table, light_state)
+-- Lit is true, false, or nil when the other car does not say.
+-- A missing lights field stays nil so older callers still dim.
+local function vehicleIsLit(other_veh)
+  if type(other_veh) ~= 'table' then return nil end
+  if other_veh.lights == false or other_veh.lightsOn == false then return false end
+  if other_veh.lights == true or other_veh.lightsOn == true then return true end
+  if other_veh.highbeam or other_veh.lowbeam then return true end
+  return nil
+end
+
+local function surroundingsAreDark()
+  local values = rawget(_G, 'electrics_values_angelo234')
+  if type(values) ~= 'table' then return nil end
+  if values.adasDark ~= nil then return values.adasDark and true or false end
+  if type(values.ambColor) == 'number' then return values.ambColor < 0.7 end
+  return nil
+end
+
+local function autoHeadlightFunction(dt, veh, vehs_in_front_table, light_state)
   local closest_veh_data = getClosestVehicle(vehs_in_front_table)
   local other_veh = closest_veh_data[1]
   local distance = closest_veh_data[2]
@@ -92,8 +112,14 @@ local function autoHeadlightFunction(veh, vehs_in_front_table, light_state)
     logger.log('I', 'auto_headlight_system', string.format('Detected vehicle %s at %.1f', id, distance))
   end
 
-  --If vehicle in front exists and distance , then dim headlights
-  if distance <= dim_distance then
+  local blocked = type(other_veh) == 'table' and other_veh.blocked or false
+  local dim = other_veh ~= nil and distance <= dim_distance
+    and behavior.shouldDimHighBeam(surroundingsAreDark(), vehicleIsLit(other_veh), blocked)
+
+  -- Dim at once. High beams come back only after the other car has been
+  -- gone long enough that a dip in the road does not flash them.
+  if dim then
+    restore_timer = 0
     desired_light_state = 1
 
     if light_state ~= 1 then
@@ -103,8 +129,9 @@ local function autoHeadlightFunction(veh, vehs_in_front_table, light_state)
     end
   else
     desired_light_state = 2
+    restore_timer = restore_timer + (dt or 0)
 
-    if light_state ~= 2 then
+    if light_state ~= 2 and restore_timer >= 0.75 then
       logger.log('I', 'auto_headlight_system', 'Attempting to restore high beams')
       pending_light_state = 2
       veh:queueLuaCommand("electrics.highbeam = true; electrics.setLightsState(2)")
@@ -174,7 +201,7 @@ local function update(dt, veh, vehs_in_front_table)
 
   last_applied_light_state = last_applied_light_state or light_state
 
-  autoHeadlightFunction(veh, vehs_in_front_table or {}, light_state)
+  autoHeadlightFunction(dt, veh, vehs_in_front_table or {}, light_state)
 end
 
 M.onHeadlightsOff = onHeadlightsOff

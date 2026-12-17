@@ -16,7 +16,7 @@ function renderFixture(relativePath, status, renderOptions) {
   const initialWidth = options.width == null ? 800 : options.width;
   const initialHeight = options.height == null ? 450 : options.height;
   const calls = {
-    texts: [], strokes: [], fills: [], wheels: [], masks: [], drawImages: [],
+    texts: [], strokes: [], fills: [], fillPaths: [], wheels: [], masks: [], drawImages: [],
     tintOperations: [], transforms: [], engineLua: [], trafficFrames: [],
     trafficRendererOptions: null, trafficDisposed: false
   };
@@ -56,7 +56,11 @@ function renderFixture(relativePath, status, renderOptions) {
         };
         if (key === 'fill') return () => {
           if (target.globalCompositeOperation === 'destination-out') calls.masks.push(currentPath.slice());
-          else calls.fills.push(target.fillStyle);
+          else {
+            calls.fills.push(target.fillStyle);
+            calls.fillPaths.push({surface: target.surface, style: target.fillStyle,
+              path: currentPath.slice()});
+          }
         };
         if (key === 'stroke') return () => calls.strokes.push({
           style: target.strokeStyle,
@@ -107,6 +111,7 @@ function renderFixture(relativePath, status, renderOptions) {
     }
   };
   const listeners = {};
+  const timeouts = [];
   const windowObject = {
     devicePixelRatio: options.dpr == null ? 1 : options.dpr,
     performance: {now: () => 500},
@@ -155,9 +160,20 @@ function renderFixture(relativePath, status, renderOptions) {
       this.width = 0;
       this.height = 0;
     },
-    bngApi: {engineLua(source) { calls.engineLua.push(source); }},
+    bngApi: {engineLua(source, callback) {
+      calls.engineLua.push(source);
+      if (typeof callback !== 'function') return;
+      if (source.includes('getADASStatus ~= nil')) callback(true);
+      else if (source.includes('getADASVisionRoadData()') && options.roads) {
+        callback({roads: options.roads, count: options.roads.length,
+          total: options.roads.length});
+      }
+    }},
     performance: windowObject.performance,
-    setTimeout() { return ++timerId; },
+    setTimeout(callback, delay) {
+      timeouts.push({callback, delay: delay || 0});
+      return ++timerId;
+    },
     clearTimeout() {},
     setInterval() { return ++timerId; },
     clearInterval() {},
@@ -182,6 +198,15 @@ function renderFixture(relativePath, status, renderOptions) {
     $on(name, callback) { listeners[name] = callback; return () => {}; }
   };
   directive.controller[directive.controller.length - 1](scope, {find: () => [canvas]});
+  if (options.roads) {
+    // Run the initial probe timer so the fixture roads reach the app exactly
+    // like the bounded engine poll does in game.
+    for (let drain = 0; drain < 10; drain++) {
+      const idx = timeouts.findIndex(t => t.delay <= 250);
+      if (idx < 0) break;
+      timeouts.splice(idx, 1)[0].callback();
+    }
+  }
   assert.equal(typeof listeners.messageFromEngine, 'function', 'renderer registers engine status listener');
   listeners.messageFromEngine({}, status);
   assert.equal(typeof frameCallback, 'function', 'renderer schedules canvas frame');
@@ -369,8 +394,20 @@ for (const file of rendererFiles) {
       `${file} positions the 3D model at the vehicle's forward distance`);
     assert.equal(trafficFrame.vehicles[0].len, 4.5,
       `${file} scales the 3D model from live vehicle dimensions`);
+    assert.equal(trafficFrame.vehicles[0].kind, 'car',
+      `${file} keeps the passenger-car mesh when a vehicle has no BeamNG category`);
     assert.equal(Object.prototype.hasOwnProperty.call(trafficFrame.vehicles[0], 'color'), false,
       `${file} does not pass the game's paint color into 3D traffic rendering`);
+    const categorized = renderFixture(file, {
+      vision_pose: pose,
+      nearby_vehicles: [{id: 'citybus', x: 2, y: 30, z: 1.6,
+        heading: 1, hl: 0, len: 12, wid: 2.5, hei: 3.2, kind: 'bus'}]
+    });
+    const busFrame = categorized.trafficFrames[categorized.trafficFrames.length - 1];
+    assert.equal(busFrame.vehicles[0].kind, 'bus',
+      `${file} forwards the BeamNG vehicle category to the mesh renderer`);
+    assert.equal(busFrame.vehicles[0].len, 12,
+      `${file} keeps a bus-length vehicle at its real size`);
   } else {
     assert.ok(oncoming.fills.includes('#e3e4d7'),
       `${file} keeps front lights on for oncoming traffic vehicles`);
@@ -567,6 +604,12 @@ assert.match(activeRendererSource, /trafficRenderer\.render\(vehicles, view\.dpr
   'the active renderer sends filtered vehicle poses into the software model renderer');
 assert.match(trafficRendererSource, /assets\/ferrari\.glb/,
   'the Canvas2D renderer loads the repository Ferrari model locally');
+assert.match(trafficRendererSource, /buildCategoryModels/,
+  'trucks, buses and the other BeamNG categories have their own meshes');
+assert.match(trafficRendererSource, /kind !== 'car' && categoryModels\[kind\]/,
+  'only passenger cars keep the Ferrari mesh');
+assert.match(activeRendererSource, /kind: v\.car\.kind \|\| 'car'/,
+  'the app passes the detected vehicle category into the mesh renderer');
 assert.match(trafficRendererSource, /DRACOLoader\.setDecoderPath/,
   'the 3D renderer configures the included local Draco decoder');
 assert.match(trafficRendererSource, /if \(name === 'body'\) return ROLE\.BODY/,
@@ -603,6 +646,100 @@ for (const relativePath of [
 ]) {
   assert.ok(fs.existsSync(path.join(root, relativePath)),
     `the 3D renderer dependency exists locally: ${relativePath}`);
+}
+
+for (const file of rendererFiles) {
+  const curvedCalls = renderFixture(file, {
+    vision_pose: pose,
+    vision_lane_world: lane,
+    lane_width: 3.5,
+    autopilot_active: true,
+    ego_len: 4.5, ego_wid: 1.9, ego_hei: 1.5
+  }, {roads: [
+    {id: 'n1|n2', n1: 'n1', n2: 'n2', x1: 0, y1: 20, z1: 0, x2: 0, y2: 40, z2: 0,
+      r1: 3.5, r2: 3.5, d1: 1, d2: 2, drivability: 1},
+    {id: 'n2|n3', n1: 'n2', n2: 'n3', x1: 0, y1: 40, z1: 0, x2: 5, y2: 60, z2: 0,
+      r1: 3.5, r2: 3.5, d1: 2, d2: 2, drivability: 1},
+    {id: 'n3|n4', n1: 'n3', n2: 'n4', x1: 5, y1: 60, z1: 0, x2: 15, y2: 80, z2: 0,
+      r1: 3.5, r2: 3.5, d1: 2, d2: 1, drivability: 1},
+  ]});
+  const subdivided = curvedCalls.fillPaths.filter(fill => fill.path.length >= 10);
+  assert.ok(subdivided.length > 0,
+    `${file} renders chained road links as subdivided curved strips, not straight quads`);
+  const source = fs.readFileSync(path.join(root, file), 'utf8');
+  assert.match(source, /catmullRomPoint\(p0, a, b, p3/,
+    `${file} subdivides road centrelines with Catmull-Rom interpolation`);
+  assert.match(source, /smoothPathPoints\(pathLocal\(state\.vision_route_world, pose\), 2\)/,
+    `${file} smooths the blue route band like the lane-centering centreline`);
+}
+
+function paintXs(calls, style) {
+  const xs = [];
+  for (const call of calls.strokes) {
+    if (call.style !== style) continue;
+    for (const point of call.path) xs.push(point.x);
+  }
+  return xs;
+}
+function mean(values) {
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+for (const file of rendererFiles) {
+  const MARK_WHITE = 'rgba(236,238,240,0.94)';
+  const MARK_YELLOW = 'rgba(232,184,74,0.96)';
+  const MARK_ARROW = 'rgba(246,248,250,0.97)';
+  const twoWay = renderFixture(file, {vision_pose: pose}, {roads: [
+    {id: 'a|b', n1: 'a', n2: 'b', x1: 0, y1: 8, z1: 0, x2: 0, y2: 48, z2: 0,
+      r1: 3.6, r2: 3.6, d1: 1, d2: 1, drivability: 1, lanes: '-+', inFirst: true}
+  ]});
+  const yellow = paintXs(twoWay, MARK_YELLOW);
+  const white = paintXs(twoWay, MARK_WHITE);
+  assert.ok(yellow.length > 8, `${file} paints the opposing-lane divider`);
+  assert.ok(Math.abs(mean(yellow) - 400) < 12,
+    `${file} keeps the centre divider on the road centre`);
+  assert.ok(white.some(x => x < 360) && white.some(x => x > 440),
+    `${file} paints white edge lines on both sides of the lane`);
+  assert.equal(twoWay.fills.includes(MARK_ARROW), false,
+    `${file} does not invent junction arrows on a road with no junction`);
+
+  function yellowCentre(inFirst) {
+    const calls = renderFixture(file, {vision_pose: pose}, {roads: [
+      {id: 'a|b', n1: 'a', n2: 'b', x1: 0, y1: 8, z1: 0, x2: 0, y2: 48, z2: 0,
+        r1: 5.2, r2: 5.2, d1: 1, d2: 1, drivability: 1, lanes: '-++', inFirst}
+    ]});
+    const xs = paintXs(calls, MARK_YELLOW);
+    assert.ok(xs.length > 8, `${file} paints the divider for inFirst=${inFirst}`);
+    return mean(xs);
+  }
+  assert.ok(yellowCentre(true) < 392,
+    `${file} puts oncoming traffic on the left of a right-hand lane string`);
+  assert.ok(yellowCentre(false) > 408,
+    `${file} flips the lane string when the segment is drawn against inNode`);
+
+  const bare = renderFixture(file, {vision_pose: pose}, {roads: [
+    {id: 'a|b', n1: 'a', n2: 'b', x1: 0, y1: 8, z1: 0, x2: 0, y2: 40, z2: 0,
+      r1: 3.5, r2: 3.5, d1: 2, d2: 2, drivability: 1}
+  ]});
+  assert.equal(paintXs(bare, MARK_YELLOW).length, 0,
+    `${file} does not invent lane paint when the link has no lane string`);
+
+  const junction = renderFixture(file, {vision_pose: pose}, {roads: [
+    {id: 'a|b', n1: 'a', n2: 'b', x1: 0, y1: -80, z1: 0, x2: 0, y2: 30, z2: 0,
+      r1: 4, r2: 4, d1: 1, d2: 3, drivability: 1, lanes: '-+', inFirst: true},
+    {id: 'b|l', n1: 'b', n2: 'l', x1: 0, y1: 30, z1: 0, x2: -28, y2: 30, z2: 0,
+      r1: 4, r2: 4, d1: 3, d2: 1, drivability: 1, lanes: '+', inFirst: true},
+    {id: 'b|r', n1: 'b', n2: 'r', x1: 0, y1: 30, z1: 0, x2: 28, y2: 30, z2: 0,
+      r1: 4, r2: 4, d1: 3, d2: 1, drivability: 1, lanes: '+', inFirst: true}
+  ]});
+  const arrowHeads = junction.fillPaths.filter(fill => fill.style === MARK_ARROW && fill.path.length >= 3);
+  assert.ok(arrowHeads.length >= 2,
+    `${file} paints a left and a right arrow in the lane approaching the junction`);
+  const arrowPoints = arrowHeads.flatMap(fill => fill.path);
+  assert.ok(mean(arrowPoints.map(point => point.x)) > 420,
+    `${file} places junction arrows in the forward lane, not on the centre line`);
+  const arrowY = mean(arrowPoints.map(point => point.y));
+  assert.ok(arrowY > 180 && arrowY < 340,
+    `${file} places junction arrows on the approach, not at the clipped edge of the link`);
 }
 
 console.log('Autopilot Vision 3D traffic, ego-layer, elevation-filter, and legacy fixture checks passed');

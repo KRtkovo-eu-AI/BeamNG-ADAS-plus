@@ -1,11 +1,17 @@
 local M = {}
 
 local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
+local behavior = require('scripts/driver_assistance_angelo234/adasBehavior')
 local system_state = "ready"
 
 local beeper_timer = 0
 
 local function soundBeepers(dt, dist, parking_lines_params, beeper_params)
+  local wave = behavior.alertWave(extra_utils.alertChoice('rcw'), 'art/sound/proximity_tone_50ms_moderate.wav')
+  if not wave then
+    beeper_timer = 0
+    return
+  end
   beeper_timer = beeper_timer + dt
 
   dist = dist + 0.2
@@ -15,14 +21,14 @@ local function soundBeepers(dt, dist, parking_lines_params, beeper_params)
     --If object is within red line distance, play constant tone
     if dist <= parking_lines_params.parking_line_red_len + parking_lines_params.parking_line_offset_long then
       if beeper_timer >= 1.0 / beeper_params.parking_warning_tone_hertz then
-        Engine.Audio.playOnce('AudioGui','art/sound/proximity_tone_50ms_moderate.wav')
+        Engine.Audio.playOnce('AudioGui', wave)
         beeper_timer = 0
       end
 
     --Else tone depends on distance
     else
       if beeper_timer >= dist / beeper_params.parking_warning_tone_dist_per_hertz then
-        Engine.Audio.playOnce('AudioGui','art/sound/proximity_tone_50ms_moderate.wav')
+        Engine.Audio.playOnce('AudioGui', wave)
         beeper_timer = 0
       end
     end
@@ -108,7 +114,7 @@ local function update(dt, veh, system_params, parking_lines_params, rev_aeb_para
   local other_veh = rear_sensor_data[1]
   local min_dist = rear_sensor_data[2] - 0.1
 
-  if extra_utils.getPart("reverse_collision_warning_angelo234") then
+  if extra_utils.getPart("reverse_collision_warning_angelo234") and behavior.ignitionOn() then
     --Play beeping sound based on min distance of prev sensor detections to obstacle
     soundBeepers(dt, min_dist, parking_lines_params, beeper_params)
   end

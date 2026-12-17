@@ -7,6 +7,7 @@
 local M = {}
 
 local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
+local behavior = require('scripts/driver_assistance_angelo234/adasBehavior')
 local logger = require('scripts/driver_assistance_angelo234/logger')
 
 local SPEED_LIMIT_UNKNOWN = -1
@@ -155,11 +156,12 @@ function M.update(dt, veh)
   end
 
   -- Audible warning when exceeding speed limit
-  if warning_enabled and current_speed_limit > 0 and veh.getVelocity then
+  local wave = behavior.alertWave(extra_utils.alertChoice('tsr'), 'art/sound/proximity_tone_50ms_moderate.wav')
+  if warning_enabled and wave and behavior.ignitionOn() and current_speed_limit > 0 and veh.getVelocity then
     local speed = vec3(veh:getVelocity()):length()
     local over_limit = speed - current_speed_limit
     if over_limit > 5.0 and not warning_played then  -- more than 18 km/h over
-      Engine.Audio.playOnce('AudioGui', 'art/sound/proximity_tone_50ms_moderate.wav')
+      Engine.Audio.playOnce('AudioGui', wave)
       warning_played = true
     elseif over_limit <= 2.0 then
       warning_played = false

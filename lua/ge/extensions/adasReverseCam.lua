@@ -60,6 +60,8 @@ local camS = { init = false, pos = vec3(0, 0, 0), dir = vec3(0, 1, 0), up = vec3
 
 -- 倒车雷达（和 driver_assistance 一样的蜂鸣逻辑）
 local BEEP_SOUND = 'art/sound/reversecam_beep_half.wav'   -- 音量已降到 50%
+local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
+local behavior = require('scripts/driver_assistance_angelo234/adasBehavior')
 local BEEP_DIST_PER_HZ = 2.75      -- 距离越近频率越高
 local BEEP_MAX_INTERVAL = 0.5      -- 最慢 2 Hz
 local beepTimer = 0
@@ -530,7 +532,11 @@ local function updateBeep(dt, veh, fwd, back, left, baseX, baseY, groundZ)
   beepTimer = beepTimer + dt
   if beepTimer >= interval then
     beepTimer = 0
-    local okp, errp = pcall(function() Engine.Audio.playOnce('AudioGui', BEEP_SOUND) end)
+    local wave = behavior.alertWave(extra_utils.alertChoice('reversecam'), BEEP_SOUND)
+    local okp, errp = true, nil
+    if wave and behavior.ignitionOn() then
+      okp, errp = pcall(function() Engine.Audio.playOnce('AudioGui', wave) end)
+    end
     if not okp then logE('beep play failed: ' .. tostring(errp)) end
   end
 end

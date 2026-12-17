@@ -6,5 +6,9 @@
             "value":250,
         },
         "slotType" : "lane_centering_assist_system_angelo234",
+        "slots2": [
+            ["name", "allowTypes", "denyTypes", "default", "description"],
+            ["lc_sound_angelo234", ["lc_sound_angelo234"], [], "lc_sound_beep_angelo234", "Warning Sound"]
+        ]
     },
 }

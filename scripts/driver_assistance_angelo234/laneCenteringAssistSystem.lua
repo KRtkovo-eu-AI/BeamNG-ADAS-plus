@@ -3,6 +3,7 @@
 local M = {}
 
 local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
+local behavior = require('scripts/driver_assistance_angelo234/adasBehavior')
 local lane_sensor = require('scripts/driver_assistance_angelo234/laneSensor')
 local _ = require("controlSystems")
 
@@ -105,8 +106,13 @@ local function queueDoubleChime()
   double_chime_pending = double_chime_pending + 2
 end
 
+local function assistWave()
+  if not lane_state.sound_enabled or not behavior.ignitionOn() then return nil end
+  return behavior.alertWave(extra_utils.alertChoice('lc'), 'art/sound/proximity_tone_50ms_moderate.wav')
+end
+
 local function updateDoubleChime(dt)
-  if not lane_state.sound_enabled then
+  if not assistWave() then
     double_chime_pending = 0
     double_chime_timer = 0
     return
@@ -115,7 +121,7 @@ local function updateDoubleChime(dt)
   double_chime_timer = double_chime_timer - (dt or 0)
   if double_chime_timer > 0 then return end
 
-  Engine.Audio.playOnce('AudioGui', DOUBLE_CHIME_SOUND)
+  Engine.Audio.playOnce('AudioGui', assistWave() or DOUBLE_CHIME_SOUND)
   double_chime_pending = double_chime_pending - 1
 
   if double_chime_pending > 0 then
@@ -879,6 +885,9 @@ local function maintainLaneModel(last_model, veh_props, params, dt, hold_time)
   last_model.offset.current = current_offset
   last_model.offset.target = target_offset
   last_model.offset.error = delta
+  if lane_state.lane_offsets and #lane_state.lane_offsets > 0 then
+    last_model.offset.occupiedError = current_offset - selectOffset(lane_state.lane_offsets, current_offset)
+  end
   last_model.offset.normalized = normalized_error
 
   if last_model.offset.legal ~= nil then
@@ -2308,6 +2317,7 @@ local function computeLaneModel(veh_props, params, sensor_data)
   local half_width = (path.lane_width or lane_width) * 0.5
   local target_offset = path.offset or desired_offset
   local lateral_error = current_offset - target_offset
+  local occupied_error = current_offset - selectOffset(offsets, current_offset)
   local normalized_error = 0
   if half_width > 1e-3 then
     normalized_error = clamp(lateral_error / half_width, -5, 5)
@@ -2354,6 +2364,7 @@ local function computeLaneModel(veh_props, params, sensor_data)
       current = current_offset,
       target = target_offset,
       error = lateral_error,
+      occupiedError = occupied_error,
       normalized = normalized_error,
       legal = legal_offset,
       legalError = legal_error,
@@ -3186,8 +3197,9 @@ local function update(dt, veh, system_params, enabled, opts)
         -- Only beep while the assist is actually steering, only if sound is
         -- enabled, and at most once per cooldown window: hovering at the
         -- warn-zone boundary otherwise re-triggers the tone constantly.
-        if not warning_played and status.active and lane_state.sound_enabled and lane_state.warning_cooldown <= 0 then
-          Engine.Audio.playOnce('AudioGui', 'art/sound/proximity_tone_50ms_moderate.wav')
+        local laneWave = assistWave()
+        if not warning_played and status.active and laneWave and lane_state.warning_cooldown <= 0 then
+          Engine.Audio.playOnce('AudioGui', laneWave)
           warning_played = true
           lane_state.warning_cooldown = 1.5
         end

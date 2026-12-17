@@ -11,6 +11,7 @@ angular.module('beamng.apps')
       var ctx = canvas.getContext('2d');
 
       vm.stateText = 'Park Assist: Off';
+      vm.spotKind = '—';
       vm.gapLen = '—';
       vm.clearFront = '—';
       vm.clearRear = '—';
@@ -45,6 +46,7 @@ angular.module('beamng.apps')
 
         var nums = data.nums || {};
         var parked = data.parked || [];
+        var spots = data.spots || [];
         var arc = data.arc || [];
 
         // ---- collect world points for auto-fit bounds ----
@@ -56,6 +58,17 @@ angular.module('beamng.apps')
         if (data.gap) { addPt(data.gap.startX, data.gap.startY); addPt(data.gap.endX, data.gap.endY); addPt(data.gap.centerX, data.gap.centerY); }
         var i;
         for (i = 0; i < arc.length; i++) addPt(arc[i].x, arc[i].y);
+        for (i = 0; i < spots.length; i++) {
+          var stall = spots[i];
+          if (typeof stall.wx !== 'number') continue;
+          var sh = stall.heading || 0, sl = (stall.len || 5) / 2, sw = (stall.wid || 2.4) / 2;
+          var scs = Math.cos(sh), ssn = Math.sin(sh);
+          var stallCorners = [[sl, sw], [sl, -sw], [-sl, -sw], [-sl, sw]];
+          for (var sk = 0; sk < stallCorners.length; sk++) {
+            addPt(stall.wx + stallCorners[sk][0] * scs - stallCorners[sk][1] * ssn,
+                  stall.wy + stallCorners[sk][0] * ssn + stallCorners[sk][1] * scs);
+          }
+        }
         for (i = 0; i < parked.length; i++) {
           var c = parked[i];
           if (typeof c.wx !== 'number') continue;
@@ -71,7 +84,7 @@ angular.module('beamng.apps')
           ctx.fillStyle = 'rgba(255,255,255,0.55)';
           ctx.font = '12px Arial, sans-serif';
           ctx.textAlign = 'center';
-          ctx.fillText('Scanning… no parked cars in range', w / 2, h / 2);
+          ctx.fillText(data.status || 'No park data yet', w / 2, h / 2);
           return;
         }
         var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -84,6 +97,23 @@ angular.module('beamng.apps')
         var scale = Math.min(w / (spanX + pad * 2), h / (spanY + pad * 2));
         var cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
         function S(x, y) { return { x: w / 2 + (x - cx) * scale, y: h / 2 - (y - cy) * scale }; }
+
+        // ---- marked stalls ----
+        for (i = 0; i < spots.length; i++) {
+          var stallDraw = spots[i];
+          if (typeof stallDraw.wx !== 'number') continue;
+          var stallPt = S(stallDraw.wx, stallDraw.wy);
+          ctx.save();
+          ctx.translate(stallPt.x, stallPt.y);
+          ctx.rotate(-(stallDraw.heading || 0));
+          var stallL = (stallDraw.len || 5) * scale, stallW = (stallDraw.wid || 2.4) * scale;
+          ctx.fillStyle = stallDraw.free ? 'rgba(60,220,90,0.18)' : 'rgba(220,80,80,0.16)';
+          ctx.strokeStyle = stallDraw.free ? 'rgba(60,220,90,0.9)' : 'rgba(220,80,80,0.75)';
+          ctx.lineWidth = 1.5;
+          ctx.fillRect(-stallL / 2, -stallW / 2, stallL, stallW);
+          ctx.strokeRect(-stallL / 2, -stallW / 2, stallL, stallW);
+          ctx.restore();
+        }
 
         // ---- gap highlight ----
         if (data.gap) {
@@ -183,6 +213,7 @@ angular.module('beamng.apps')
             data = d;
             var nums = d.nums || {};
             vm.stateText = d.status || ('Park: ' + (d.state || 'idle'));
+            vm.spotKind = d.parkType || (d.spots && d.spots.length ? (d.spots.length + ' marked') : '—');
             var gap = d.gap || {};
             vm.gapLen = fmt(gap.gapLen !== undefined ? gap.gapLen : nums.gapLen, 1, ' m');
             vm.clearFront = fmt(nums.frontClear, 2, ' m');

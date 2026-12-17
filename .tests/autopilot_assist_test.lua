@@ -195,6 +195,34 @@ describe('autopilotAssist left-turn right-of-way', function()
     expect(m._leftTurnConflict(ctx, props, {dir = -1, pos = {x = 10, y = 0}})).toEqual(nil)
     expect(m._leftTurnConflict(ctx, props, {dir = -1, angle = 0.4, pos = {x = 10, y = 0}})).toEqual(nil)
   end)
+
+  it('does not yield to stationary opposing vehicles outside the conflict zone', function()
+    local m = load()
+    local props = {
+      id = 1, center_pos = {x = 0, y = 0, z = 0},
+      dir = {x = 1, y = 0, z = 0}, dir_right = {x = 0, y = -1, z = 0},
+      speed = 10, half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local turn = {dir = -1, pos = {x = 20, y = 0}}
+    local function conflictAt(x, y, speed)
+      local ctx = {scanVehicles = false, frontData = {[3] = {{other_veh_props = {
+        id = 2, center_pos = {x = x, y = y, z = 0},
+        dir = {x = -1, y = 0, z = 0}, speed = speed,
+        half_x = 0.9, half_y = 2.2, half_z = 0.8,
+      }}}}}
+      return m._leftTurnConflict(ctx, props, turn)
+    end
+    -- stopped queue 25 m before the turn point: nobody to yield to here
+    expect(conflictAt(45, 0, 0)).toEqual(nil)
+    -- stopped in an offset (merge) lane at the turn point's longitude
+    expect(conflictAt(24, 5.4, 0)).toEqual(nil)
+    -- already past the conflict point at speed
+    expect(conflictAt(14, 0, 12)).toEqual(nil)
+    -- stopped vehicle physically occupying the conflict zone still blocks
+    local blocked = conflictAt(24, 0, 0)
+    expect(blocked ~= nil).toEqual(true)
+    expect(blocked.vehicleId).toEqual(2)
+  end)
 end)
 
 describe('autopilotAssist traffic signals', function()
@@ -224,7 +252,9 @@ describe('autopilotAssist traffic signals', function()
 
   it('caps speed cautiously for lane changes, slower when blocked', function()
     local m = load()
-    expect(m._laneChangeCap(80, false)).toEqual(11.0)
+    -- No cap while the target lane is clear: slowing down would shrink the
+    -- AI's speed-dependent commit point and postpone the lane change.
+    expect(m._laneChangeCap(80, false)).toEqual(nil)
     expect(m._laneChangeCap(80, true)).toEqual(5.0)
     expect(m._laneChangeCap(30, true)).toEqual(2.5)
     expect(m._laneChangeCap(nil, true)).toEqual(2.5)
@@ -261,6 +291,40 @@ describe('autopilotAssist traffic signals', function()
     expect(dec.kind).toEqual('stop')
     expect(dec.stopDist).toEqual(25)
     expect(dec.state).toEqual('redTrafficLight')
+  end)
+
+  it('keeps braking for a stop sign latched across junction segment dropout', function()
+    local instance = {
+      getVehPlacement = function() return { dot = 1, dist = 25, relDist = -25 } end,
+      getState = function() return 'basicStop' end,
+    }
+    local world = {
+      roadN1 = 'roadA', roadN2 = 'roadB',
+      trafficSignals = {
+        getData = function() return { active = true } end,
+        getMapNodeSignals = function()
+          return { roadA = { roadB = { { instance = 'stop1', action = 3, state = 'basicStop', pos = { x = 25, y = 0 } } } } }
+        end,
+        getSignalByName = function() return instance end,
+      },
+    }
+    local m = load(world)
+    local veh = { getID = function() return 7 end }
+    local props = { center_pos = { x = 0, y = 0 }, dir = { x = 1, y = 0 }, speed = 8 }
+    local first = m._checkSignal(veh, props)
+    expect(first.kind).toEqual('briefStop')
+    expect(first.stopDist).toEqual(25)
+    -- inside the junction area the closest-road lookup switches to the
+    -- crossing segment and the stop-sign entry disappears; the latched
+    -- briefStop must keep braking to a hold at the stop line
+    world.roadN1 = 'crossing'
+    world.roadN2 = 'other'
+    local nearProps = { center_pos = { x = 20, y = 0 }, dir = { x = 1, y = 0 }, speed = 5 }
+    local second = m._checkSignal(veh, nearProps)
+    expect(second ~= nil).toEqual(true)
+    expect(second.kind).toEqual('briefStop')
+    expect(second.latched).toEqual(true)
+    expect(second.hold).toEqual(true)
   end)
 
   it('ignores a red light on the other vertical road level', function()
@@ -348,7 +412,7 @@ describe('autopilotAssist exact destination', function()
       dec = m.update(0.15, { veh = veh, props = props })
     end
     expect(dec.routeDone).toEqual(true)
-    expect(dec.finalApproach).toEqual(false)
+    expect(dec.finalApproach).toEqual(true) -- stopped at the destination: pull-over final approach
   end)
 
   it('does not report route done while still driving through the last waypoint area', function()
@@ -529,12 +593,171 @@ describe('autopilotAssist lane-change blinker direction', function()
     expect(m._laneChangeDir(nil)).toEqual(nil)
   end)
 
-  it('leaves lane-change indicator ownership to BeamNG AI', function()
+  it('plans signal and manoeuvre distances well ahead of the lane-change node', function()
     local m = load()
-    expect(m._laneChangeSignalOwnedByAI({side = -1})).toEqual(true)
-    expect(m._laneChangeSignalOwnedByAI({side = 1})).toEqual(true)
-    expect(m._laneChangeSignalOwnedByAI({side = 0})).toEqual(false)
-    expect(m._laneChangeSignalOwnedByAI(nil)).toEqual(false)
+    expect(m._laneChangeManeuverDist(0)).toEqual(70)
+    expect(m._laneChangeManeuverDist(8)).toEqual(88)
+    expect(m._laneChangeManeuverDist(14)).toEqual(124)
+    expect(m._laneChangeManeuverDist(25)).toEqual(190)
+    expect(m._laneChangeManeuverDist(30)).toEqual(220)
+    expect(m._laneChangeSignalDist(14)).toEqual(166)
+    -- signalling always starts before the lateral movement
+    expect(m._laneChangeSignalDist(25) > m._laneChangeManeuverDist(25)).toEqual(true)
+    expect(m._laneChangeSignalDist(8) > m._laneChangeManeuverDist(8)).toEqual(true)
+  end)
+
+  it('signals before the manoeuvre and only requests an early commit after the lead time', function()
+    local m = load()
+    -- speed 14 m/s: manoeuvre at 124 m, signal from 166 m
+    local far = m._laneChangeTiming(14, 200, false, false, 10)
+    expect(far.signal).toEqual(false)
+    expect(far.earlyCommit).toEqual(false)
+    local signalling = m._laneChangeTiming(14, 150, false, false, 0)
+    expect(signalling.signal).toEqual(true)
+    expect(signalling.earlyCommit).toEqual(false)
+    local tooSoon = m._laneChangeTiming(14, 120, false, false, 1.0)
+    expect(tooSoon.signal).toEqual(true)
+    expect(tooSoon.earlyCommit).toEqual(false) -- indicator lead time not elapsed yet
+    local ready = m._laneChangeTiming(14, 120, false, false, 2.5)
+    expect(ready.earlyCommit).toEqual(true)
+    local blocked = m._laneChangeTiming(14, 120, true, false, 5)
+    expect(blocked.earlyCommit).toEqual(false) -- target lane occupied alongside
+    local committed = m._laneChangeTiming(14, 120, false, true, 0)
+    expect(committed.signal).toEqual(true)
+    expect(committed.earlyCommit).toEqual(false) -- AI already committing
+    local unknown = m._laneChangeTiming(14, nil, false, false, 5)
+    expect(unknown.signal).toEqual(false)
+    expect(unknown.earlyCommit).toEqual(false)
+  end)
+
+  it('pre-signals a planned lane change itself, before the AI starts moving over', function()
+    local path = {}
+    for i = 0, 15 do path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 } } end
+    path[1].distToTarget = 300
+    local m = load({ groundMarkers = { routePlanner = { path = path } } })
+    local cmds = {}
+    local veh = { queueLuaCommand = function(_, c) cmds[#cmds + 1] = c end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 14,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    -- 150 m out at 14 m/s: inside the signal distance (166 m), before the
+    -- manoeuvre distance (124 m) -- indicator must already be on.
+    local dec = m.update(0.15, { veh = veh, props = props,
+      laneChange = { side = 1, dist = 150, commit = false, alternate = 'alt1' } })
+    expect(dec.blinker).toEqual(1)
+    expect(dec.laneChange.signal).toEqual(true)
+    expect(dec.laneChange.earlyCommit).toEqual(false)
+    local sentRight = false
+    for _, c in ipairs(cmds) do
+      if c:find('set_right_signal%(true, true%)') then sentRight = true end
+    end
+    expect(sentRight).toEqual(true)
+  end)
+
+  it('does not signal a lane change that is still far ahead, and waits when the target lane is blocked', function()
+    local path = {}
+    for i = 0, 15 do path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 } } end
+    path[1].distToTarget = 300
+    local gm = { routePlanner = { path = path } }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 14,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local veh = { queueLuaCommand = function() end, getID = function() return 1 end }
+    local mFar = load({ groundMarkers = gm })
+    local far = mFar.update(0.15, { veh = veh, props = props,
+      laneChange = { side = 1, dist = 300, commit = false, alternate = 'alt1' } })
+    expect(far.blinker).toEqual(0)
+    expect(far.laneChange.signal).toEqual(false)
+
+    local mBlocked = load({ groundMarkers = gm })
+    local frontData = { {}, { { other_veh_props = { center_pos = { x = 5, y = -3, z = 0 } } } } }
+    local blockedDec = mBlocked.update(0.15, { veh = veh, props = props, frontData = frontData,
+      laneChange = { side = 1, dist = 100, commit = false, alternate = 'alt1' } })
+    expect(blockedDec.laneChange.blocked).toEqual(true)
+    expect(blockedDec.laneChange.earlyCommit).toEqual(false)
+    expect(blockedDec.speedCapMs).toEqual(5.0)
+  end)
+
+  it('signals the lane-change direction, not an opposite bend, while moving over', function()
+    -- right bend at x=75, left lane change signalling at 150 m out
+    local path = {
+      { pos = { x = 0, y = 0, z = 0 } }, { pos = { x = 25, y = 0, z = 0 } },
+      { pos = { x = 50, y = 0, z = 0 } }, { pos = { x = 75, y = 0, z = 0 } },
+      { pos = { x = 100, y = -25, z = 0 } }, { pos = { x = 125, y = -50, z = 0 } },
+    }
+    path[1].distToTarget = 300
+    local m = load({ groundMarkers = { routePlanner = { path = path } } })
+    local veh = { queueLuaCommand = function() end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 14,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local dec = m.update(0.15, { veh = veh, props = props,
+      laneChange = { side = -1, dist = 150, commit = false, alternate = 'altL' } })
+    expect(dec.turnDir).toEqual(1) -- the bend to the right is detected...
+    expect(dec.blinker).toEqual(-1) -- ...but the car is moving left, so it signals left
+  end)
+
+  it('lets an imminent opposite turn outrank an uncommitted lane change', function()
+    -- right bend at x=25 (imminent), left lane change still 150 m out
+    local path = {
+      { pos = { x = 0, y = 0, z = 0 } }, { pos = { x = 25, y = 0, z = 0 } },
+      { pos = { x = 50, y = -25, z = 0 } }, { pos = { x = 75, y = -50, z = 0 } },
+    }
+    path[1].distToTarget = 300
+    local m = load({ groundMarkers = { routePlanner = { path = path } } })
+    local veh = { queueLuaCommand = function() end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 14,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local dec = m.update(0.15, { veh = veh, props = props,
+      laneChange = { side = -1, dist = 150, commit = false, alternate = 'altL' } })
+    expect(dec.blinker).toEqual(1)
+  end)
+
+  it('plans a curb pull-over with indicator near the destination and finishes there', function()
+    local path = {}
+    for i = 0, 10 do
+      path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 }, wp = (i == 10 and 'dest' or nil) }
+    end
+    path[1].distToTarget = 200
+    local gm = { routePlanner = { path = path } }
+    local veh = { queueLuaCommand = function() end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 170, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 8,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local mFar = load({ groundMarkers = gm })
+    props.center_pos.x = 0
+    local far = mFar.update(0.15, { veh = veh, props = props })
+    expect(far.pullOver).toEqual(nil)
+
+    local m = load({ groundMarkers = gm })
+    props.center_pos.x = 170
+    props.speed = 8
+    local dec = m.update(0.15, { veh = veh, props = props })
+    expect(dec.pullOver).toEqual(true)
+    expect(dec.finalApproach).toEqual(true)
+    expect(dec.blinker).toEqual(1) -- signalling towards the right curb
+    expect(dec.pullOverPoint ~= nil).toEqual(true)
+    expect(dec.pullOverPoint.x > 190 and dec.pullOverPoint.x < 200).toEqual(true)
+    expect(dec.pullOverPoint.y < -2 and dec.pullOverPoint.y > -3).toEqual(true)
+    expect(dec.pullOverSpeed >= 1.5 and dec.pullOverSpeed <= 5).toEqual(true)
+    -- stopped at the curb point: route done (Autopilot disengages there)
+    props.center_pos.x = dec.pullOverPoint.x
+    props.center_pos.y = dec.pullOverPoint.y
+    props.speed = 0
+    local done = nil
+    for _ = 1, 8 do done = m.update(0.15, { veh = veh, props = props }) end
+    expect(done.routeDone).toEqual(true)
   end)
 end)
 
@@ -781,5 +1004,329 @@ describe('autopilotAssist green signal reporting', function()
     local queue = m._stoppedLeadAhead({scanVehicles = true, veh = ownObject}, props)
     expect(queue ~= nil).toEqual(true)
     expect(queue.vehicleId).toEqual(2)
+  end)
+end)
+
+describe('autopilotAssist off-road escape', function()
+  local function straightRoute()
+    local path = {}
+    for i = 0, 12 do path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 } } end
+    path[1].distToTarget = 240
+    return { routePlanner = { path = path } }
+  end
+
+  it('measures signed lateral distance and chooses a clear rejoin point', function()
+    local m = load({ groundMarkers = straightRoute() })
+    local p = pts({ { 0, 0 }, { 50, 0 }, { 100, 0 } })
+    local cum = m._cumulativeDistances(p)
+    local distRight, signedRight = m._routeLateral(p, cum, 25, -10)
+    expect(distRight).toEqual(10)
+    expect(signedRight).toEqual(10) -- south of an eastbound route is its right side
+    local distLeft, signedLeft = m._routeLateral(p, cum, 25, 10)
+    expect(distLeft).toEqual(10)
+    expect(signedLeft).toEqual(-10)
+
+    local plan = m._planOffRoadEscape(0, -10, 1, 0, p, cum, 0, 10, nil,
+      { { angle = 0, dist = 25 }, { angle = 40, dist = 25 } })
+    expect(plan ~= nil).toEqual(true)
+    expect(math.abs(plan.point.x - 14) < 1e-6).toEqual(true)
+    expect(plan.point.y).toEqual(0)
+    expect(plan.dir).toEqual(-1) -- rejoin point is to the left of the heading
+  end)
+
+  it('rejects a rejoin corridor blocked by a detected vehicle or a close ray hit', function()
+    local m = load({ groundMarkers = straightRoute() })
+    local p = pts({ { 0, 0 }, { 50, 0 }, { 100, 0 } })
+    local cum = m._cumulativeDistances(p)
+    local byVehicle = m._planOffRoadEscape(0, -10, 1, 0, p, cum, 0, 10,
+      { { x = 10, y = -3, radius = 2.4 } },
+      { { angle = 0, dist = 25 }, { angle = 40, dist = 25 } })
+    expect(byVehicle ~= nil).toEqual(true)
+    expect(byVehicle.point.x > 14).toEqual(true) -- first candidate is obstructed; a later one is used
+
+    local byRay = m._planOffRoadEscape(0, -10, 1, 0, p, cum, 0, 10, nil,
+      { { angle = 0, dist = 3 }, { angle = 40, dist = 3 } })
+    expect(byRay).toEqual(nil)
+  end)
+
+  it('plans a signalled creep-speed rejoin and holds still when every candidate is blocked', function()
+    local gm = straightRoute()
+    local clear = load({ groundMarkers = gm })
+    local veh = { queueLuaCommand = function() end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = -10, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 0,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local clearCast = function() return nil end
+    local dec = clear.update(0.15, { veh = veh, props = props, castRay = clearCast })
+    expect(dec.offRoad).toEqual(true)
+    expect(dec.offRoadPoint.x).toEqual(14)
+    expect(dec.offRoadPoint.y).toEqual(0)
+    expect(dec.offRoadSpeed >= 1.5 and dec.offRoadSpeed <= 3.2).toEqual(true)
+    expect(dec.blinker).toEqual(-1)
+    expect(dec.wrongWay).toEqual(false)
+
+    local blocked = load({ groundMarkers = gm })
+    local wallCast = function() return { dist = 3 } end
+    local held = blocked.update(0.15, { veh = veh, props = props, castRay = wallCast })
+    expect(held.offRoad).toEqual(true)
+    expect(held.offRoadBlocked).toEqual(true)
+    expect(held.offRoadPoint).toEqual(nil)
+    expect(held.hold).toEqual(true)
+  end)
+
+  it('allows engaging Autopilot while facing away from the route off-road', function()
+    local m = load({ groundMarkers = straightRoute() })
+    local veh = { props = {
+      center_pos = { x = 0, y = -10, z = 0 }, dir = { x = -1, y = 0, z = 0 },
+    } }
+    expect(m.checkEngageAlignment(veh)).toEqual(1)
+  end)
+end)
+
+describe('autopilotAssist lights and emergency hazards', function()
+  local function straightRoute()
+    local path = {}
+    for i = 0, 12 do path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 } } end
+    path[1].distToTarget = 240
+    return { routePlanner = { path = path } }
+  end
+
+  local function countCmds(cmds, needle)
+    local n = 0
+    for _, c in ipairs(cmds) do
+      if c:find(needle, 1, true) then n = n + 1 end
+    end
+    return n
+  end
+
+  it('reads actual light and hazard states from electrics values', function()
+    local m = load()
+    expect(m._actualLightsState({ lights_state = 0 })).toEqual(0)
+    expect(m._actualLightsState({ lights_state = 1 })).toEqual(1)
+    expect(m._actualLightsState({ lights_state = 2 })).toEqual(2)
+    expect(m._actualLightsState({ lowbeam = true })).toEqual(1)
+    expect(m._actualLightsState({ highbeam = 1 })).toEqual(2)
+    expect(m._actualLightsState({})).toEqual(nil)
+    expect(m._actualLightsState(nil)).toEqual(nil)
+    expect(m._actualHazardOn({ hazard_enabled = 1 })).toEqual(true)
+    expect(m._actualHazardOn({ hazard_enabled = 0 })).toEqual(false)
+    expect(m._actualHazardOn({ hazard = 1 })).toEqual(nil) -- pulsing value cannot prove warn state
+    expect(m._autopilotLightsTarget(0, false, false)).toEqual(1)
+    expect(m._autopilotLightsTarget(0, true, false)).toEqual(2)
+    expect(m._autopilotLightsTarget(1, true, true)).toEqual(nil) -- dimming module owns 1<->2
+    expect(m._autopilotLightsTarget(0, true, true)).toEqual(2) -- ...but Autopilot turns them on
+  end)
+
+  it('switches hazards on for strong braking from speed and off 2 s after stopping', function()
+    local m = load()
+    local h = { active = false }
+    expect(m._emergencyHazardStep(h, 25, 0.15, 0)).toEqual(false)
+    expect(m._emergencyHazardStep(h, 24, 0.15, 0.15)).toEqual(true) -- 6.7 m/s^2
+    expect(m._emergencyHazardStep(h, 0, 0.15, 0.3)).toEqual(true)
+    expect(m._emergencyHazardStep(h, 0, 0.15, 2.29)).toEqual(true)
+    expect(m._emergencyHazardStep(h, 0, 0.15, 2.45)).toEqual(false)
+    local gentle = { active = false }
+    m._emergencyHazardStep(gentle, 20, 0.15, 0)
+    expect(m._emergencyHazardStep(gentle, 19.85, 0.15, 0.15)).toEqual(false) -- 1 m/s^2
+    local slow = { active = false }
+    m._emergencyHazardStep(slow, 7.9, 0.15, 0)
+    expect(m._emergencyHazardStep(slow, 0, 0.15, 0.15)).toEqual(false) -- from too low a speed
+  end)
+
+  it('turns low beam on by day and high beam at night', function()
+    local gm = straightRoute()
+    local function run(extraCtx, ev)
+      local m = load({ groundMarkers = gm })
+      local cmds = {}
+      local veh = { queueLuaCommand = function(_, c) cmds[#cmds + 1] = c end, getID = function() return 1 end }
+      local props = {
+        center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+        dir_right = { x = 0, y = -1, z = 0 }, speed = 5,
+        half_x = 0.9, half_y = 2.2, half_z = 0.8,
+      }
+      local ctx = { veh = veh, props = props, ev = ev }
+      for k, v in pairs(extraCtx or {}) do ctx[k] = v end
+      local dec = m.update(0.15, ctx)
+      return dec, cmds
+    end
+    local dayDec, dayCmds = run({}, { lights_state = 0 })
+    expect(dayDec.lightsState).toEqual(1)
+    expect(countCmds(dayCmds, 'setLightsState(1)')).toEqual(1)
+    local nightDec, nightCmds = run({ night = true }, { lights_state = 0 })
+    expect(nightDec.night).toEqual(true)
+    expect(nightDec.lightsState).toEqual(2)
+    expect(countCmds(nightCmds, 'setLightsState(2)')).toEqual(1)
+  end)
+
+  it('requests high beam once to arm dimming, then leaves 1<->2 to the dimming module', function()
+    local m = load({ groundMarkers = straightRoute() })
+    local cmds = {}
+    local veh = { queueLuaCommand = function(_, c) cmds[#cmds + 1] = c end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 5,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local ctx = { veh = veh, props = props, night = true, autoHeadlightDimming = true,
+      ev = { lights_state = 1 } }
+    m.update(0.15, ctx)
+    expect(countCmds(cmds, 'setLightsState(2)')).toEqual(1) -- arming request
+    m.update(0.15, ctx) -- dimming switched back to low beam: do not fight it
+    expect(countCmds(cmds, 'setLightsState(2)')).toEqual(1)
+  end)
+
+  it('shows hazards during emergency braking and restores the turn signal afterwards', function()
+    local path = {
+      { pos = { x = 0, y = 0, z = 0 }, distToTarget = 80 },
+      { pos = { x = 20, y = 0, z = 0 } }, { pos = { x = 60, y = 0, z = 0 } },
+      { pos = { x = 60, y = 20, z = 0 } }, { pos = { x = 60, y = 40, z = 0 }, wp = 'dest' },
+    }
+    local m = load({ groundMarkers = { routePlanner = { path = path } } })
+    local cmds = {}
+    local veh = { queueLuaCommand = function(_, c) cmds[#cmds + 1] = c end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 25,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local realClock = os.clock
+    local fakeNow = 1000
+    os.clock = function() return fakeNow end
+    local hazardEv = { lights_state = 1, hazard_enabled = 1,
+      signal_left_input = true, signal_right_input = true }
+    m.update(0.15, { veh = veh, props = props, ev = { lights_state = 1 } })
+    fakeNow = 1000.15
+    props.speed = 24
+    local braking = m.update(0.15, { veh = veh, props = props, ev = { lights_state = 1 } })
+    fakeNow = 1000.3
+    props.speed = 0
+    m.update(0.15, { veh = veh, props = props, ev = hazardEv })
+    local mark = #cmds
+    fakeNow = 1002.45
+    local after = m.update(0.15, { veh = veh, props = props, ev = hazardEv })
+    os.clock = realClock
+    expect(braking.hazards).toEqual(true)
+    expect(braking.hazardOwned).toEqual(true)
+    expect(countCmds(cmds, 'set_warn_signal(true)')).toEqual(1)
+    expect(after.hazards).toEqual(nil)
+    expect(after.blinker).toEqual(-1) -- the left turn signal is back
+    local warnOffAt, leftAt = nil, nil
+    for i = mark + 1, #cmds do
+      if cmds[i]:find('set_warn_signal(false)', 1, true) and not warnOffAt then warnOffAt = i end
+      if cmds[i]:find('set_left_signal(true, true)', 1, true) and not leftAt then leftAt = i end
+    end
+    expect(warnOffAt ~= nil).toEqual(true)
+    expect(leftAt ~= nil and warnOffAt < leftAt).toEqual(true)
+  end)
+end)
+
+describe('autopilotAssist horn', function()
+  local function egoProps(speed)
+    return {
+      id = 1, center_pos = { x = 0, y = 0, z = 0 },
+      dir = { x = 1, y = 0, z = 0 }, dir_right = { x = 0, y = -1, z = 0 },
+      velocity = { x = speed, y = 0, z = 0 }, speed = speed,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+  end
+
+  local function otherProps(x, y, dirX, dirY, vx, vy, extra)
+    local p = {
+      id = 2, center_pos = { x = x, y = y, z = 0 },
+      dir = { x = dirX, y = dirY, z = 0 },
+      velocity = { x = vx, y = vy, z = 0 },
+      speed = math.sqrt(vx * vx + vy * vy),
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    if extra then for k, v in pairs(extra) do p[k] = v end end
+    return p
+  end
+
+  local function threatFor(ego, other)
+    local m = load()
+    local ctx = { frontData = { {}, { { other_veh_props = other } } } }
+    return m._hornThreat(ctx, ego)
+  end
+
+  it('detects head-on and crossing collision courses', function()
+    local headOn = threatFor(egoProps(10), otherProps(30, 0, -1, 0, -10, 0))
+    expect(headOn ~= nil).toEqual(true)
+    expect(headOn.kind).toEqual('collision-course')
+    local crossing = threatFor(egoProps(10), otherProps(20, -20, 0, 1, 0, 10))
+    expect(crossing ~= nil).toEqual(true)
+    expect(crossing.kind).toEqual('collision-course')
+  end)
+
+  it('does not horn for ordinary traffic, queues or adjacent oncoming lanes', function()
+    -- oncoming vehicle properly in its own lane
+    expect(threatFor(egoProps(10), otherProps(30, 3.6, -1, 0, -10, 0))).toEqual(nil)
+    -- stopped queue ahead while ego is also stopped
+    expect(threatFor(egoProps(0), otherProps(15, 0, 1, 0, 0, 0))).toEqual(nil)
+    -- same-direction lead vehicle at a comfortable gap (TTC > 2 s)
+    expect(threatFor(egoProps(20), otherProps(25, 0, 1, 0, 10, 0))).toEqual(nil)
+    -- crossing vehicle whose path misses the ego vehicle by metres
+    expect(threatFor(egoProps(10), otherProps(20, -26, 0, 1, 0, 10))).toEqual(nil)
+  end)
+
+  it('horns for urgent rear-end closing and for a vehicle cutting into the lane', function()
+    local urgent = threatFor(egoProps(20), otherProps(12, 0, 1, 0, 10, 0))
+    expect(urgent ~= nil).toEqual(true)
+    expect(urgent.kind).toEqual('rear-end')
+    local brakingLead = threatFor(egoProps(20), otherProps(20, 0, 1, 0, 10, 0,
+      { acceleration = { x = 0, y = 4, z = 0 } }))
+    expect(brakingLead ~= nil).toEqual(true)
+    local cutIn = threatFor(egoProps(10), otherProps(15, 3, 1, 0, 9, -3))
+    expect(cutIn ~= nil).toEqual(true)
+    expect(cutIn.kind).toEqual('cut-in')
+  end)
+
+  it('gives one short blast and then enforces a long cooldown', function()
+    local m = load()
+    local horn = { untilAt = nil, cooldownUntil = -9, sent = false }
+    local threat = { vehicleId = 2, kind = 'collision-course' }
+    local sounding, started = m._hornStep(horn, threat, 0)
+    expect(sounding).toEqual(true)
+    expect(started).toEqual(true)
+    local sounding2, started2 = m._hornStep(horn, threat, 0.3)
+    expect(sounding2).toEqual(true)
+    expect(started2).toEqual(false)
+    local sounding3 = m._hornStep(horn, threat, 0.8)
+    expect(sounding3).toEqual(false)
+    local sounding4, started4 = m._hornStep(horn, threat, 3)
+    expect(sounding4).toEqual(false) -- still in cooldown
+    expect(started4).toEqual(false)
+    local sounding5, started5 = m._hornStep(horn, threat, 7.1)
+    expect(sounding5).toEqual(true)
+    expect(started5).toEqual(true)
+  end)
+
+  it('sounds the horn once for an oncoming vehicle in our lane', function()
+    local path = {}
+    for i = 0, 12 do path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 } } end
+    path[1].distToTarget = 240
+    local m = load({ groundMarkers = { routePlanner = { path = path } } })
+    local cmds = {}
+    local veh = { queueLuaCommand = function(_, c) cmds[#cmds + 1] = c end, getID = function() return 1 end }
+    local props = egoProps(10)
+    props.dir_right = { x = 0, y = -1, z = 0 }
+    local oncoming = otherProps(30, 0, -1, 0, -10, 0)
+    local ctx = { veh = veh, props = props, ev = { lights_state = 1 },
+      frontData = { {}, {}, { { other_veh_props = oncoming } } } }
+    local dec = m.update(0.15, ctx)
+    expect(dec.hornThreat ~= nil).toEqual(true)
+    expect(dec.horn).toEqual(true)
+    local onCount = 0
+    for _, c in ipairs(cmds) do
+      if c:find('electrics.horn(true)', 1, true) then onCount = onCount + 1 end
+    end
+    expect(onCount).toEqual(1)
+    m.update(0.15, ctx) -- same threat inside the cooldown: no second blast
+    local onCount2 = 0
+    for _, c in ipairs(cmds) do
+      if c:find('electrics.horn(true)', 1, true) then onCount2 = onCount2 + 1 end
+    end
+    expect(onCount2).toEqual(1)
   end)
 end)

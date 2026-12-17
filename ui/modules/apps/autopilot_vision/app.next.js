@@ -135,8 +135,119 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
           r: a.r + (b.r - a.r) * t }; }
         return [at(first), at(last)];
       }
+      // Road centreline curvature: the same uniform Catmull-Rom subdivision
+      // the Lane Centering debug app receives from Lua, applied here to
+      // chained map links so roads render as continuous curves instead of
+      // isolated straight quads per graph link.
+      function catmullRomValue(c0, c1, c2, c3, t) {
+        var t2 = t * t, t3 = t2 * t;
+        return 0.5 * ((2 * c1) + (-c0 + c2) * t
+          + (2 * c0 - 5 * c1 + 4 * c2 - c3) * t2
+          + (-c0 + 3 * c1 - 3 * c2 + c3) * t3);
+      }
+      function catmullRomPoint(p0, p1, p2, p3, t) {
+        function field(name, fallback) {
+          if (valid(p0[name]) && valid(p1[name]) && valid(p2[name]) && valid(p3[name])) {
+            return catmullRomValue(p0[name], p1[name], p2[name], p3[name], t);
+          }
+          return valid(p1[name]) ? p1[name] : fallback;
+        }
+        return {x: field('x', 0), y: field('y', 0), z: field('z', 0), r: field('r', 3.5)};
+      }
+      function smoothPathPoints(path, subdivisions) {
+        if (!path || path.length < 2) return path || [];
+        var out = [path[0]];
+        for (var i = 0; i < path.length - 1; i++) {
+          var p0 = path[Math.max(0, i - 1)], p1 = path[i];
+          var p2 = path[i + 1], p3 = path[Math.min(path.length - 1, i + 2)];
+          for (var step = 1; step <= subdivisions; step++) {
+            out.push(catmullRomPoint(p0, p1, p2, p3, step / subdivisions));
+          }
+        }
+        return out;
+      }
+      function buildRoadAdjacency(links) {
+        var adjacency = {};
+        function add(node, link, endName) {
+          if (node == null) return;
+          var key = String(node);
+          if (!adjacency[key]) adjacency[key] = [];
+          adjacency[key].push({link: link, end: endName});
+        }
+        for (var i = 0; i < links.length; i++) {
+          add(links[i].n1, links[i], 'a');
+          add(links[i].n2, links[i], 'b');
+        }
+        return adjacency;
+      }
+      // Far endpoint of the straightest continuation of this link at one end
+      // (through-road at junctions), or null when there is none.
+      function roadContinuationFar(link, atB, adjacency) {
+        var node = atB ? link.n2 : link.n1;
+        if (node == null || !adjacency) return null;
+        var here = atB ? link.bOrig : link.aOrig;
+        var dirx = link.bOrig.x - link.aOrig.x, diry = link.bOrig.y - link.aOrig.y;
+        var len = Math.sqrt(dirx * dirx + diry * diry);
+        if (len < 1e-6) return null;
+        dirx /= len; diry /= len;
+        var entries = adjacency[String(node)] || [], best = null, bestScore = 0.2;
+        for (var i = 0; i < entries.length; i++) {
+          var entry = entries[i];
+          if (entry.link === link) continue;
+          var far = entry.end === 'a' ? entry.link.bOrig : entry.link.aOrig;
+          if (!far) continue;
+          var vx = here.x - far.x, vy = here.y - far.y;
+          var vlen = Math.sqrt(vx * vx + vy * vy);
+          if (vlen < 1e-6) continue;
+          var score = (vx / vlen) * dirx + (vy / vlen) * diry;
+          if (score > bestScore) { bestScore = score; best = far; }
+        }
+        return best;
+      }
+      function roadSegmentSamples(link, adjacency) {
+        var a = link.aOrig, b = link.bOrig;
+        var dx = b.x - a.x, dy = b.y - a.y;
+        var len = Math.sqrt(dx * dx + dy * dy);
+        if (len < 0.001) return [a, b];
+        var subdivisions = clamp(Math.ceil(len / 4), 1, 6);
+        var dirx = dx / len, diry = dy / len;
+        var p0 = roadContinuationFar(link, false, adjacency)
+          || {x: a.x - dirx * len, y: a.y - diry * len, z: a.z, r: a.r};
+        var p3 = roadContinuationFar(link, true, adjacency)
+          || {x: b.x + dirx * len, y: b.y + diry * len, z: b.z, r: b.r};
+        var samples = [];
+        for (var step = 0; step <= subdivisions; step++) {
+          samples.push(catmullRomPoint(p0, a, b, p3, step / subdivisions));
+        }
+        return samples;
+      }
+      function clipRoadSamples(samples) {
+        var near = -9, far = 170, out = [];
+        function push(p) {
+          var last = out[out.length - 1];
+          if (!last || Math.abs(p.x - last.x) > 1e-4 || Math.abs(p.y - last.y) > 1e-4) out.push(p);
+        }
+        function at(p, q, t) {
+          return {x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t,
+            z: (p.z || 0) + ((q.z || 0) - (p.z || 0)) * t,
+            r: (p.r || 3.5) + ((q.r || 3.5) - (p.r || 3.5)) * t};
+        }
+        for (var i = 0; i < samples.length - 1; i++) {
+          var a = samples[i], b = samples[i + 1], dy = b.y - a.y;
+          if (Math.abs(dy) < 1e-6) {
+            if (a.y >= near && a.y <= far) { push(a); push(b); }
+            continue;
+          }
+          var tNear = (near - a.y) / dy, tFar = (far - a.y) / dy;
+          var lo = Math.max(0, Math.min(tNear, tFar));
+          var hi = Math.min(1, Math.max(tNear, tFar));
+          if (lo > hi) continue;
+          push(at(a, b, lo)); push(at(a, b, hi));
+        }
+        return out;
+      }
       function prepareRoads(roads, pose) {
-        var visible = [];
+        var visible = [], links = [];
         if (!roads) return visible;
         for (var i = 0; i < roads.length; i++) {
           var link = roads[i];
@@ -149,20 +260,41 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
           b.z = valid(link.z2) && valid(pose.gz) ? link.z2 - pose.gz : 0;
           var midDepth = Math.max(0, (a.y + b.y) * 0.5);
           if (Math.abs((a.z + b.z) * 0.5) > Math.max(5, midDepth * 0.055)) continue;
-          var clip = clipRoad(a, b);
-          if (!clip) continue;
-          a = clip[0]; b = clip[1];
-          var pa = point(a.x, a.y, a.z), pb = point(b.x, b.y, b.z);
-          if (!pa || !pb) continue;
-          var maxR = Math.max(a.r * pa.s, b.r * pb.s);
-          if (Math.max(pa.x, pb.x) + maxR < -35 || Math.min(pa.x, pb.x) - maxR > W + 35) continue;
-          if (Math.min(pa.y, pb.y) - maxR > H + 30 || Math.max(pa.y, pb.y) + maxR < -35) continue;
+          links.push({aOrig: a, bOrig: b, n1: link.n1, n2: link.n2,
+            id: link.id, d1: link.d1 || 0, d2: link.d2 || 0,
+            drive: link.drivability, lanes: link.lanes,
+            inFirst: link.inFirst, oneWay: link.oneWay});
+        }
+        var adjacency = buildRoadAdjacency(links);
+        for (var j = 0; j < links.length; j++) {
+          var item = links[j];
+          var samples = clipRoadSamples(roadSegmentSamples(item, adjacency));
+          if (samples.length < 2) continue;
+          var a = samples[0], b = samples[samples.length - 1];
+          var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, maxR = 0;
+          var offScreen = true;
+          for (var k = 0; k < samples.length; k++) {
+            var p = point(samples[k].x, samples[k].y, samples[k].z);
+            if (!p) continue;
+            offScreen = false;
+            minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+            minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+            maxR = Math.max(maxR, (samples[k].r || 3.5) * p.s);
+          }
+          if (offScreen) continue;
+          if (maxX + maxR < -35 || minX - maxR > W + 35) continue;
+          if (minY - maxR > H + 30 || maxY + maxR < -35) continue;
           var dx = b.x - a.x, dy = b.y - a.y;
           var length = Math.sqrt(dx * dx + dy * dy);
           if (length < 0.001) continue;
-          visible.push({a: a, b: b, nx: dy / length, ny: -dx / length,
-            depth: (a.y + b.y) * 0.5, id: link.id,
-            d1: link.d1 || 0, d2: link.d2 || 0, drive: link.drivability});
+          var depth = 0;
+          for (var s2 = 0; s2 < samples.length; s2++) depth += samples[s2].y;
+          visible.push({a: a, b: b, samples: samples, nx: dy / length, ny: -dx / length,
+            depth: depth / samples.length, id: item.id,
+            d1: item.d1, d2: item.d2, drive: item.drive,
+            n1: item.n1, n2: item.n2, lanes: item.lanes,
+            inFirst: item.inFirst, oneWay: item.oneWay,
+            originA: item.aOrig, originB: item.bOrig});
         }
         // Draw the map far-to-near. The spatial index deliberately returns a
         // stable graph order, not a visibility order; without this, a side
@@ -173,13 +305,29 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         return visible;
       }
       function roadShape(s, extra, fill) {
-        var ra = s.a.r + extra, rb = s.b.r + extra;
-        var p1 = point(s.a.x - s.nx * ra, s.a.y - s.ny * ra, s.a.z);
-        var p2 = point(s.a.x + s.nx * ra, s.a.y + s.ny * ra, s.a.z);
-        var p3 = point(s.b.x + s.nx * rb, s.b.y + s.ny * rb, s.b.z);
-        var p4 = point(s.b.x - s.nx * rb, s.b.y - s.ny * rb, s.b.z);
-        if (!p1 || !p2 || !p3 || !p4) return;
-        polygon([p1, p2, p3, p4], fill);
+        if (s.samples && s.samples.length >= 2) {
+          var left = [], right = [];
+          for (var i = 0; i < s.samples.length; i++) {
+            var c = s.samples[i];
+            var prev = s.samples[Math.max(0, i - 1)];
+            var next = s.samples[Math.min(s.samples.length - 1, i + 1)];
+            var tx = next.x - prev.x, ty = next.y - prev.y;
+            var tl = Math.sqrt(tx * tx + ty * ty) || 1;
+            var nx = ty / tl, ny = -tx / tl;
+            var rad = (c.r || 3.5) + extra;
+            var pl = point(c.x - nx * rad, c.y - ny * rad, c.z);
+            var pr = point(c.x + nx * rad, c.y + ny * rad, c.z);
+            if (pl && pr) { left.push(pl); right.push(pr); }
+          }
+          if (left.length >= 2) polygon(left.concat(right.reverse()), fill);
+        } else {
+          var ra = s.a.r + extra, rb = s.b.r + extra;
+          var p1 = point(s.a.x - s.nx * ra, s.a.y - s.ny * ra, s.a.z);
+          var p2 = point(s.a.x + s.nx * ra, s.a.y + s.ny * ra, s.a.z);
+          var p3 = point(s.b.x + s.nx * rb, s.b.y + s.ny * rb, s.b.z);
+          var p4 = point(s.b.x - s.nx * rb, s.b.y - s.ny * rb, s.b.z);
+          if (p1 && p2 && p3 && p4) polygon([p1, p2, p3, p4], fill);
+        }
         // Ground-plane circles connect links at a junction. Draw the border
         // pass for EVERY road first, then the asphalt pass for EVERY road:
         // internal borders disappear instead of forming a white graph grid.
@@ -363,6 +511,337 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
           travelled += len;
         }
         ctx.lineCap = 'butt';
+      }
+      // Per-segment lane markings from the BeamNG lane string ('++--' etc.),
+      // oriented to the drawn a -> b curve. Edge lines are solid white, same
+      // direction lanes are separated by a dashed white line, and opposing
+      // directions by a double yellow line. BeamNG has no per-lane turn
+      // restrictions, so arrows at a junction are inferred from the outgoing
+      // edges (like the editor aiViz arrows) and painted in each incoming lane.
+      var MARK_WHITE = 'rgba(236,238,240,0.94)';
+      var MARK_YELLOW = 'rgba(232,184,74,0.96)';
+      var MARK_ARROW = 'rgba(246,248,250,0.97)';
+      function orientedLaneString(s) {
+        if (!s || typeof s.lanes !== 'string' || !s.lanes.length) return null;
+        var lanes = s.lanes;
+        if (s.inFirst === false) {
+          var flipped = '';
+          for (var i = lanes.length - 1; i >= 0; i--) {
+            var c = lanes.charAt(i);
+            flipped += c === '+' ? '-' : (c === '-' ? '+' : c);
+          }
+          lanes = flipped;
+        }
+        return lanes;
+      }
+      function halfRoad(frame) {
+        return Math.max(1.55, (frame.r || 3.5) - 0.22);
+      }
+      function boundaryOffsetAt(frame, boundary, count) {
+        return (boundary / count - 0.5) * 2 * halfRoad(frame);
+      }
+      function laneOffsetAt(frame, index, count) {
+        return ((index + 0.5) / count - 0.5) * 2 * halfRoad(frame);
+      }
+      function sampleFrames(samples) {
+        var frames = [];
+        for (var i = 0; i < samples.length; i++) {
+          var c = samples[i];
+          var prev = samples[Math.max(0, i - 1)];
+          var next = samples[Math.min(samples.length - 1, i + 1)];
+          var tx = next.x - prev.x, ty = next.y - prev.y;
+          var tl = Math.sqrt(tx * tx + ty * ty) || 1;
+          frames.push({x: c.x, y: c.y, z: c.z || 0, r: c.r || 3.5,
+            tx: tx / tl, ty: ty / tl, nx: ty / tl, ny: -tx / tl});
+        }
+        return frames;
+      }
+      function sampleCumulative(frames) {
+        var cum = [0];
+        for (var i = 1; i < frames.length; i++) {
+          var dx = frames[i].x - frames[i - 1].x, dy = frames[i].y - frames[i - 1].y;
+          cum.push(cum[i - 1] + Math.sqrt(dx * dx + dy * dy));
+        }
+        return cum;
+      }
+      function blendDir(ax, ay, bx, by, t) {
+        var x = ax + (bx - ax) * t, y = ay + (by - ay) * t;
+        var len = Math.sqrt(x * x + y * y) || 1;
+        return {x: x / len, y: y / len};
+      }
+      function sampleFrameAtArc(frames, cum, arc) {
+        if (!frames.length) return null;
+        arc = clamp(arc, 0, cum[cum.length - 1] || 0);
+        var seg = frames.length - 1;
+        for (var i = 1; i < frames.length; i++) {
+          if (arc <= cum[i] || i === frames.length - 1) { seg = i; break; }
+        }
+        if (seg === 0) return frames[0];
+        var a = frames[seg - 1], b = frames[seg];
+        var segLen = cum[seg] - cum[seg - 1];
+        var t = segLen > 1e-6 ? clamp((arc - cum[seg - 1]) / segLen, 0, 1) : 0;
+        var tangent = blendDir(a.tx, a.ty, b.tx, b.ty, t);
+        var normal = blendDir(a.nx, a.ny, b.nx, b.ny, t);
+        if (tangent.x * normal.y - tangent.y * normal.x > 0) {
+          normal = {x: tangent.y, y: -tangent.x};
+        }
+        return {x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t,
+          z: a.z + (b.z - a.z) * t, r: a.r + (b.r - a.r) * t,
+          tx: tangent.x, ty: tangent.y, nx: normal.x, ny: normal.y};
+      }
+      function closestArc(frames, cum, target) {
+        if (!target || !frames || frames.length < 2) return null;
+        var bestArc = null, bestD = 9;
+        for (var i = 1; i < frames.length; i++) {
+          var a = frames[i - 1], b = frames[i];
+          var vx = b.x - a.x, vy = b.y - a.y;
+          var lenSq = vx * vx + vy * vy;
+          var t = lenSq > 1e-8 ? clamp(((target.x - a.x) * vx + (target.y - a.y) * vy) / lenSq, 0, 1) : 0;
+          var dx = target.x - (a.x + vx * t), dy = target.y - (a.y + vy * t);
+          var dist = dx * dx + dy * dy;
+          if (dist < bestD) {
+            bestD = dist;
+            bestArc = cum[i - 1] + (cum[i] - cum[i - 1]) * t;
+          }
+        }
+        return bestArc;
+      }
+      function inMarkingGap(arc, gaps) {
+        for (var i = 0; i < gaps.length; i++) {
+          if (Math.abs(arc - gaps[i].arc) < gaps[i].radius) return true;
+        }
+        return false;
+      }
+      function paintCurve(frames, cum, offsetAt, color, dashed, gaps) {
+        var total = cum[cum.length - 1] || 0;
+        if (total < 1.5) return;
+        var step = 1.35, dashOn = 3.15, period = 6.5;
+        var run = [], runWidth = 0;
+        function flush() {
+          if (run.length >= 2) {
+            ctx.strokeStyle = color;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.lineWidth = runWidth;
+            ctx.beginPath();
+            ctx.moveTo(run[0].x, run[0].y);
+            for (var i = 1; i < run.length; i++) ctx.lineTo(run[i].x, run[i].y);
+            ctx.stroke();
+          }
+          run = [];
+          runWidth = 0;
+        }
+        for (var arc = 0; arc <= total + 0.001; arc += step) {
+          var along = Math.min(arc, total);
+          var onDash = !dashed || ((along % period) <= dashOn);
+          if (!onDash || inMarkingGap(along, gaps)) { flush(); continue; }
+          var fr = sampleFrameAtArc(frames, cum, along);
+          if (!fr || fr.y < -8 || fr.y > 150) { flush(); continue; }
+          var off = offsetAt(fr);
+          var p = point(fr.x + fr.nx * off, fr.y + fr.ny * off, fr.z + 0.045);
+          if (!p) { flush(); continue; }
+          var width = clamp(p.s * 0.17, 1.2, 5.4);
+          if (run.length && Math.abs(runWidth - width) > 1.5) flush();
+          runWidth = run.length ? runWidth * 0.6 + width * 0.4 : width;
+          run.push(p);
+        }
+        flush();
+        ctx.lineCap = 'butt';
+        ctx.lineJoin = 'miter';
+      }
+      function drawPaintArrow(cx, cy, z, dirx, diry, kind) {
+        var len = Math.sqrt(dirx * dirx + diry * diry);
+        if (len < 1e-6) return;
+        dirx /= len; diry /= len;
+        var lx = -diry, ly = dirx;
+        var shape = kind === 'left'
+          ? [[-1.2, 0], [0.15, 0], [0.5, 0.5], [0.72, 1.25]]
+          : kind === 'right'
+            ? [[-1.2, 0], [0.15, 0], [0.5, -0.5], [0.72, -1.25]]
+            : [[-1.3, 0], [1.2, 0]];
+        var projected = [];
+        for (var i = 0; i < shape.length; i++) {
+          var p = point(cx + dirx * shape[i][0] + lx * shape[i][1],
+            cy + diry * shape[i][0] + ly * shape[i][1], z + 0.07);
+          if (!p) return;
+          projected.push(p);
+        }
+        var head = projected[projected.length - 1];
+        var prev = projected[projected.length - 2];
+        var hx = head.x - prev.x, hy = head.y - prev.y;
+        var hl = Math.sqrt(hx * hx + hy * hy) || 1;
+        hx /= hl; hy /= hl;
+        var px = -hy, py = hx;
+        var headLen = clamp(head.s * 1.25, 5.5, 18);
+        var headW = headLen * 0.62;
+        ctx.strokeStyle = MARK_ARROW;
+        ctx.fillStyle = MARK_ARROW;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = clamp(head.s * 0.24, 1.7, 7);
+        ctx.beginPath();
+        ctx.moveTo(projected[0].x, projected[0].y);
+        for (var j = 1; j < projected.length - 1; j++) ctx.lineTo(projected[j].x, projected[j].y);
+        ctx.lineTo(head.x - hx * headLen * 0.45, head.y - hy * headLen * 0.45);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(head.x, head.y);
+        ctx.lineTo(head.x - hx * headLen + px * headW, head.y - hy * headLen + py * headW);
+        ctx.lineTo(head.x - hx * headLen - px * headW, head.y - hy * headLen - py * headW);
+        ctx.closePath();
+        ctx.fill();
+        ctx.lineCap = 'butt';
+        ctx.lineJoin = 'miter';
+      }
+      function movementsForLane(pos, count, hasLeft, hasStraight, hasRight) {
+        if (count <= 1) {
+          var kinds = [];
+          if (hasLeft) kinds.push('left');
+          if (hasStraight || (!hasLeft && !hasRight)) kinds.push('straight');
+          if (hasRight) kinds.push('right');
+          if (kinds.length > 2) return ['straight'];
+          return kinds.length ? kinds : ['straight'];
+        }
+        if (hasLeft && pos === 0) return ['left'];
+        if (hasRight && pos === count - 1) return ['right'];
+        if (hasStraight) return ['straight'];
+        if (hasLeft && !hasRight) return ['left'];
+        if (hasRight && !hasLeft) return ['right'];
+        if (hasLeft && pos < count * 0.5) return ['left'];
+        if (hasRight) return ['right'];
+        return ['straight'];
+      }
+      function markingGaps(item) {
+        var gaps = [];
+        function add(arc, origin, degree) {
+          if (arc == null || (degree || 0) < 3) return;
+          gaps.push({arc: arc, radius: clamp(((origin && origin.r) || 3.5) * 0.85, 2.8, 8)});
+        }
+        add(item.arc1, item.s.originA, item.s.d1);
+        add(item.arc2, item.s.originB, item.s.d2);
+        return gaps;
+      }
+      function drawIntersectionArrows(item, nodeOuts) {
+        var ends = [
+          {node: item.s.n1, deg: item.s.d1, arc: item.arc1, atA: true},
+          {node: item.s.n2, deg: item.s.d2, arc: item.arc2, atA: false}
+        ];
+        for (var e = 0; e < ends.length; e++) {
+          var end = ends[e];
+          if (end.node == null || (end.deg || 0) < 3 || end.arc == null) continue;
+          var info = nodeOuts[String(end.node)];
+          if (!info || !info.length) continue;
+          var room = end.atA ? item.total - end.arc : end.arc;
+          var back = Math.min(11, room - 1.2);
+          if (back < 3.2) continue;
+          var approach = sampleFrameAtArc(item.frames, item.cum, end.atA ? end.arc + back : end.arc - back);
+          var arrive = sampleFrameAtArc(item.frames, item.cum, end.arc);
+          if (!approach || !arrive || approach.y < 1.5 || approach.y > 120) continue;
+          var inx = end.atA ? -arrive.tx : arrive.tx;
+          var iny = end.atA ? -arrive.ty : arrive.ty;
+          var dirx = end.atA ? -approach.tx : approach.tx;
+          var diry = end.atA ? -approach.ty : approach.ty;
+          var incoming = [];
+          for (var li = 0; li < item.lanes.length; li++) {
+            var ch = item.lanes.charAt(li);
+            if (end.atA ? ch !== '-' : ch !== '+') continue;
+            var off = laneOffsetAt(approach, li, item.lanes.length);
+            incoming.push({
+              offset: off,
+              left: off * (approach.nx * (-diry) + approach.ny * dirx)
+            });
+          }
+          if (!incoming.length) continue;
+          incoming.sort(function(a, b) { return b.left - a.left; });
+          var hasStraight = false, hasLeft = false, hasRight = false;
+          for (var oi = 0; oi < info.length; oi++) {
+            var out = info[oi];
+            if (out.seg === item.s) continue;
+            var ol = Math.sqrt(out.x * out.x + out.y * out.y);
+            if (ol < 1e-6) continue;
+            var ax = out.x / ol, ay = out.y / ol;
+            var dot = inx * ax + iny * ay;
+            var cross = inx * ay - iny * ax;
+            if (dot > 0.8) hasStraight = true;
+            else if (cross >= 0) hasLeft = true;
+            else hasRight = true;
+          }
+          if (!hasStraight && !hasLeft && !hasRight) continue;
+          var lx = -diry, ly = dirx;
+          for (var pos = 0; pos < incoming.length; pos++) {
+            var kinds = movementsForLane(pos, incoming.length, hasLeft, hasStraight, hasRight);
+            var lane = incoming[pos];
+            for (var ki = 0; ki < kinds.length; ki++) {
+              var shift = (ki - (kinds.length - 1) / 2) * 1.05;
+              drawPaintArrow(
+                approach.x + approach.nx * lane.offset + lx * shift,
+                approach.y + approach.ny * lane.offset + ly * shift,
+                approach.z, dirx, diry, kinds[ki]);
+            }
+          }
+        }
+      }
+      function drawLaneMarkings(prepared) {
+        if (!prepared || !prepared.length) return;
+        var items = [];
+        for (var si = 0; si < prepared.length; si++) {
+          var s = prepared[si];
+          var lanes = orientedLaneString(s);
+          var samples = s.samples && s.samples.length >= 2 ? s.samples : [s.a, s.b];
+          if (!lanes || samples.length < 2 || (s.drive != null && s.drive <= 0.05)) continue;
+          var frames = sampleFrames(samples);
+          var cum = sampleCumulative(frames);
+          var total = cum[cum.length - 1] || 0;
+          if (total < 3) continue;
+          items.push({s: s, lanes: lanes, frames: frames, cum: cum, total: total,
+            arc1: closestArc(frames, cum, s.originA),
+            arc2: closestArc(frames, cum, s.originB)});
+        }
+        var nodeOuts = {};
+        function outsFor(key) {
+          if (!nodeOuts[key]) nodeOuts[key] = [];
+          return nodeOuts[key];
+        }
+        for (var i = 0; i < items.length; i++) {
+          var item = items[i];
+          if (item.lanes.indexOf('+') >= 0 && item.arc1 != null && item.s.n1 != null) {
+            var leaveA = sampleFrameAtArc(item.frames, item.cum, item.arc1);
+            if (leaveA) outsFor(String(item.s.n1)).push({seg: item.s, x: leaveA.tx, y: leaveA.ty});
+          }
+          if (item.lanes.indexOf('-') >= 0 && item.arc2 != null && item.s.n2 != null) {
+            var leaveB = sampleFrameAtArc(item.frames, item.cum, item.arc2);
+            if (leaveB) outsFor(String(item.s.n2)).push({seg: item.s, x: -leaveB.tx, y: -leaveB.ty});
+          }
+        }
+        for (var k = 0; k < items.length; k++) {
+          var drawn = items[k];
+          var count = drawn.lanes.length;
+          var gaps = markingGaps(drawn);
+          paintCurve(drawn.frames, drawn.cum, function(fr) {
+            return boundaryOffsetAt(fr, 0, count);
+          }, MARK_WHITE, false, gaps);
+          paintCurve(drawn.frames, drawn.cum, function(fr) {
+            return boundaryOffsetAt(fr, count, count);
+          }, MARK_WHITE, false, gaps);
+          for (var j = 1; j < count; j++) {
+            var boundary = j;
+            var c1 = drawn.lanes.charAt(boundary - 1), c2 = drawn.lanes.charAt(boundary);
+            if ((c1 !== '+' && c1 !== '-') || (c2 !== '+' && c2 !== '-')) continue;
+            if (c1 === c2) {
+              paintCurve(drawn.frames, drawn.cum, function(fr) {
+                return boundaryOffsetAt(fr, boundary, count);
+              }, MARK_WHITE, true, gaps);
+            } else {
+              paintCurve(drawn.frames, drawn.cum, function(fr) {
+                return boundaryOffsetAt(fr, boundary, count) - 0.16;
+              }, MARK_YELLOW, false, gaps);
+              paintCurve(drawn.frames, drawn.cum, function(fr) {
+                return boundaryOffsetAt(fr, boundary, count) + 0.16;
+              }, MARK_YELLOW, false, gaps);
+            }
+          }
+          drawIntersectionArrows(drawn, nodeOuts);
+        }
       }
       function drawLaneGuides(path, zones) {
         // This path is the actual Lane Centering world path, already offset
@@ -823,10 +1302,11 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         farHaze.addColorStop(0.50, 'rgba(12,13,14,0.18)');
         farHaze.addColorStop(1, 'rgba(12,13,14,0)');
         ctx.fillStyle = farHaze; ctx.fillRect(0, 0, W, 125);
+        drawLaneMarkings(prepared);
 
         var laneModel = pathLocal(state.vision_lane_world, pose);
         var lane = laneModel;
-        var route = pathLocal(state.vision_route_world, pose);
+        var route = smoothPathPoints(pathLocal(state.vision_route_world, pose), 2);
         var reference = route.length > 1 ? route : laneModel;
         if (lane.length < 2) lane = route;
         if (lane.length < 2) lane = nearestRoadPath(prepared);

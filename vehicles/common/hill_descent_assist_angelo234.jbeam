@@ -1,0 +1,10 @@
+{
+    "hill_descent_assist_angelo234": {
+        "information":{
+            "authors":"angelo234",
+            "name":"Hill Descent Assist",
+            "value":180,
+        },
+        "slotType" : "hill_descent_assist_angelo234",
+    },
+}

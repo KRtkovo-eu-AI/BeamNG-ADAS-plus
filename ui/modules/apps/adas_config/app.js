@@ -25,6 +25,11 @@ angular.module('beamng.apps')
       vm.profiles = ['comfort', 'sport', 'eco', 'custom'];
       vm.driving_profile_name = 'comfort';
       vm.following_time = 1.0;
+      vm.aeb_stage = 'SAFE';
+      vm.acc_stop_go = 'cruise';
+      vm.lane_color = 'grey';
+      vm.hands_on = 'idle';
+      vm.adas_package = 'none';
 
       vm.getProfileLabel = function (name) {
         var labels = { comfort: 'Comfort', sport: 'Sport', eco: 'Eco', custom: 'Custom' };
@@ -83,6 +88,16 @@ angular.module('beamng.apps')
             vm.auto_park_entry_mode = status.auto_park_entry_mode;
             vm.driving_profile_name = status.driving_profile_name || 'comfort';
             vm.following_time = status.following_time || 1.0;
+            vm.aeb_stage = status.aeb_stage || 'SAFE';
+            vm.blind_spot_left = !!status.blind_spot_left;
+            vm.blind_spot_right = !!status.blind_spot_right;
+            vm.acc_stop_go = status.acc_stop_go || 'cruise';
+            vm.lane_color = status.lane_color || 'grey';
+            vm.hands_on = status.hands_on || 'idle';
+            vm.adas_package = status.adas_package || 'none';
+            vm.hill_descent_active = !!status.hill_descent_active;
+            vm.auto_hold_active = !!status.auto_hold_active;
+            vm.cross_traffic_active = !!status.cross_traffic_active;
 
             // Update system states
             var sysMap = {

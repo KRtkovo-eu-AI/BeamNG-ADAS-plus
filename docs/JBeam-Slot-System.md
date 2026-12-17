@@ -1,6 +1,6 @@
 # ADAS+ JBeam Slot System Documentation
 
-> **Version:** 3.1 | **Last Updated:** 2026-12-15 (slots2 migration for BeamNG 0.40)
+> **Version:** 3.2 | **Last Updated:** 2026-12-17 (slots2 migration for BeamNG 0.40)
 
 This document describes how the ADAS+ mod integrates with BeamNG's part slot system, how to install ADAS systems on vehicles, and how to create custom vehicle configs.
 

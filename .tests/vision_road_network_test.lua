@@ -21,6 +21,54 @@ describe('Autopilot Vision minimap road graph', function()
     })
     expect(#graph.segments).toEqual(1)
     expect(graph.segments[1].r1 >= 1.5 and graph.segments[1].r2 >= 1.5).toEqual(true)
+    -- endpoint node ids are preserved for UI-side road chaining/curvature
+    expect((graph.segments[1].n1 == 'a' and graph.segments[1].n2 == 'b')
+      or (graph.segments[1].n1 == 'b' and graph.segments[1].n2 == 'a')).toEqual(true)
+    -- no lane data and no inNode: BeamNG's default is right-hand traffic
+    -- (radii 5/6 -> one lane each way, '-' then '+') in a -> b order
+    expect(graph.segments[1].lanes).toEqual('-+')
+    expect(graph.segments[1].inFirst).toEqual(true)
+  end)
+
+  it('preserves real lane strings and canonical orientation, and synthesizes one-way lanes', function()
+    local network = load()
+    local graph = network.build({
+      a = {pos = {x = 0, y = 0, z = 0}, radius = 7, links = {
+        b = {drivability = 1, lanes = '++--', inNode = 'b', outNode = 'a'}}},
+      b = {pos = {x = 10, y = 0, z = 0}, radius = 7, links = {}},
+      c = {pos = {x = 20, y = 0, z = 0}, radius = 7, links = {d = {drivability = 1, oneWay = true}}},
+      d = {pos = {x = 30, y = 0, z = 0}, radius = 7, links = {}},
+    })
+    expect(#graph.segments).toEqual(2)
+    local byId = {}
+    for _, s in ipairs(graph.segments) do byId[s.id] = s end
+    local ab = byId['a|b']
+    expect(ab.lanes).toEqual('++--')
+    -- canonical direction is b -> a, so a segment drawn a -> b (or b -> a,
+    -- depending on iteration order) must say which endpoint is the inNode
+    if ab.n1 == 'a' then expect(ab.inFirst).toEqual(false) else expect(ab.inFirst).toEqual(true) end
+    local cd = byId['c|d']
+    expect(cd.lanes:sub(1, 1)).toEqual('+')
+    expect(cd.lanes:find('-', 1, true)).toEqual(nil)
+    expect(network._synthesizeLanes(false, 7, 7, false)).toEqual('--++')
+    expect(network._synthesizeLanes(false, 7, 7, nil)).toEqual('--++')
+    expect(network._synthesizeLanes(false, 7, 7, true)).toEqual('++--')
+  end)
+
+  it('orients synthesized one-way lanes by inNode instead of draw order', function()
+    local graph = load().build({
+      a = {pos = {x = 0, y = 0, z = 0}, radius = 4, links = {
+        b = {drivability = 1, oneWay = true, inNode = 'b', outNode = 'a'}}},
+      b = {pos = {x = 12, y = 0, z = 0}, radius = 4, links = {}},
+    }, false)
+    expect(#graph.segments).toEqual(1)
+    local segment = graph.segments[1]
+    expect(segment.lanes:find('-', 1, true)).toEqual(nil)
+    if segment.n1 == 'a' then
+      expect(segment.inFirst).toEqual(false)
+    else
+      expect(segment.inFirst).toEqual(true)
+    end
   end)
 
   it('queries links that cross the visible range even when both nodes are far away', function()

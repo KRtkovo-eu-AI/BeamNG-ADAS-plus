@@ -1,0 +1,14 @@
+{
+    "lane_departure_warning_angelo234": {
+        "information":{
+            "authors":"angelo234",
+            "name":"Lane Departure Warning",
+            "value":150,
+        },
+        "slotType" : "lane_departure_warning_angelo234",
+        "slots2": [
+            ["name", "allowTypes", "denyTypes", "default", "description"],
+            ["ldw_sound_angelo234", ["ldw_sound_angelo234"], [], "ldw_sound_beep_angelo234", "Warning Sound"]
+        ]
+    },
+}

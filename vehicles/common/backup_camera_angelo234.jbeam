@@ -9,7 +9,8 @@
         "slots2": [
             ["name", "allowTypes", "denyTypes", "default", "description"],
             ["trajectory_lines_angelo234", ["trajectory_lines_angelo234"], [], "trajectory_lines_angelo234", "Trajectory Lines"],
-            ["parking_lines_angelo234", ["parking_lines_angelo234"], [], "parking_lines_angelo234", "Parking Lines"]
+            ["parking_lines_angelo234", ["parking_lines_angelo234"], [], "parking_lines_angelo234", "Parking Lines"],
+            ["reversecam_sound_angelo234", ["reversecam_sound_angelo234"], [], "reversecam_sound_beep_angelo234", "Warning Sound"]
         ]
     }
 }

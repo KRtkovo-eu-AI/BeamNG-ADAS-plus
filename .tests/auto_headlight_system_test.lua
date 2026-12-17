@@ -38,7 +38,7 @@ describe('Auto Headlight Dimming', function()
 
       _G.electrics_values_angelo234.lights_state = 1
 
-      auto_headlight_system.update(0.25, veh, {})
+      auto_headlight_system.update(1.0, veh, {})
       expect(veh.commands[#veh.commands]).toEqual('electrics.highbeam = true; electrics.setLightsState(2)')
 
       expect(#logs).toEqual(3)

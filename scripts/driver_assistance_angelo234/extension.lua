@@ -97,6 +97,15 @@ M._visionRoadNetwork = loadModule('visionRoadNetwork')
 M._autopilotAssist = loadModule('autopilotAssist')
 M._inputActionRegistration = loadModule('inputActionRegistration')
 M._autopilotVisionVehicleLayer = loadModule('autopilotVisionVehicleLayer')
+M._visionVehicleClass = loadModule('visionVehicleClass')
+M._adasBehavior = loadModule('adasBehavior')
+M._brakeAuthority = loadModule('brakeAuthority')
+M._crossTraffic = loadModule('crossTrafficAlert')
+M._blindSpot = loadModule('blindSpotMonitor')
+M._parkingProximity = loadModule('parkingProximity')
+M._hillDescent = loadModule('hillDescentAssist')
+M._autoHold = loadModule('autoHold')
+M._handsOn = loadModule('handsOnDetection')
 
 local first_update = true
 
@@ -720,6 +729,7 @@ local autopilot_enable_template = [[
       ai.setAvoidCars('on')
       ai.driveUsingPath{wpTargetList = %s, driveInLane = 'on', avoidCars = 'on', routeSpeedMode = 'legal'}
     end
+    autopilotEarlyLaneChangeAngelo234 = true
     if input and input.setAllowedInputSource then
       input.setAllowedInputSource('steering', 'ai', true)
       input.setAllowedInputSource('steering', 'local', false)
@@ -745,6 +755,7 @@ local autopilot_retarget_template = [[
 local autopilot_disable_command = [[
     local prevEnableElectrics = autopilotPrevEnableElectrics
     autopilotPrevEnableElectrics = nil
+    autopilotEarlyLaneChangeAngelo234 = nil
     if ai then
       if ai.setParameters and prevEnableElectrics ~= nil then
         ai.setParameters({enableElectrics = prevEnableElectrics and true or false})
@@ -981,8 +992,11 @@ end
 -- avoid new chunk locals (200-local limit).
 -- Vehicle-Lua dump of the AI's next planned lane change (same currentRoute
 -- upvalue trick as lane centering's route dump). Result arrives via
--- M.receiveAutopilotLaneChange below.
-autopilot_state.lanechange_request_command = [[
+-- M.receiveAutopilotLaneChange below. The shared snippet resolves the AI's
+-- currentRoute table in the vehicle Lua VM for both the periodic dump and
+-- the early-commit command (Autopilot only: gated by the
+-- autopilotEarlyLaneChangeAngelo234 flag set in the enable template).
+autopilot_state.lanechange_route_dump_snippet = [[
   local routeData = nil
   if ai and ai.dumpCurrentRoute and type(debug) == 'table' and type(debug.getupvalue) == 'function' then
     local idx = 1
@@ -993,6 +1007,8 @@ autopilot_state.lanechange_request_command = [[
       idx = idx + 1
     end
   end
+]]
+autopilot_state.lanechange_request_command = autopilot_state.lanechange_route_dump_snippet .. [[
   local payload = nil
   if routeData and routeData.laneChanges and routeData.laneChanges[1] then
     local lc = routeData.laneChanges[1]
@@ -1001,11 +1017,43 @@ autopilot_state.lanechange_request_command = [[
     if curIdx and routeData.pathLength and routeData.pathLength[lc.pathIdx] and routeData.pathLength[curIdx] then
       dist = routeData.pathLength[lc.pathIdx] - routeData.pathLength[curIdx]
     end
-    payload = { side = lc.side, dist = dist, commit = lc.commit and true or false }
+    payload = {
+      side = lc.side, dist = dist, commit = lc.commit and true or false,
+      pathIdx = lc.pathIdx, alternate = lc.alternate,
+    }
   end
   local encoded = payload and jsonEncode(payload) or ''
   obj:queueGameEngineLua(string.format('extensions.driver_assistance_angelo234.receiveAutopilotLaneChange(%q)', encoded))
 ]]
+-- Ask the vehicle AI to commit its currently planned lane change now
+-- (setting laneChanges[1].commit is exactly what the AI does itself when
+-- its own distance threshold trips; from then on it signals and moves over
+-- towards the lane-change node). Guarded by the Autopilot flag, the
+-- expected side, and the expected alternate node so a stale request can
+-- never commit a different (newly replanned) lane change.
+autopilot_state.lanechange_commit_template = autopilot_state.lanechange_route_dump_snippet .. [[
+  if autopilotEarlyLaneChangeAngelo234 then
+    local lc = routeData and routeData.laneChanges and routeData.laneChanges[1] or nil
+    local expectedSide = %d
+    local expectedAlternate = %q
+    if lc and not lc.commit and lc.side and lc.side ~= 0
+      and ((expectedSide < 0 and lc.side < 0) or (expectedSide > 0 and lc.side > 0))
+      and (expectedAlternate == '' or tostring(lc.alternate or '') == expectedAlternate)
+      and (not routeData.plan or not routeData.plan[2] or not lc.pathIdx
+        or routeData.plan[2].pathidx <= lc.pathIdx) then
+      lc.commit = true
+    end
+  end
+]]
+autopilot_state.queueLaneChangeCommit = function(veh, laneChange)
+  if not veh or type(laneChange) ~= 'table' or not laneChange.dir then return end
+  local alternate = laneChange.alternate
+  if type(alternate) ~= 'string' and type(alternate) ~= 'number' then alternate = '' end
+  veh:queueLuaCommand(string.format(
+    autopilot_state.lanechange_commit_template,
+    laneChange.dir < 0 and -1 or 1,
+    tostring(alternate)))
+end
 
 autopilot_state.speed_template = [[
     if ai then
@@ -1118,8 +1166,12 @@ local function autopilotEngage(wpList, announce)
   autopilot_state.stuckReverseDone = false
   autopilot_state.stuckRerouteTried = false
   autopilot_state.wasNudging = false
+  autopilot_state.wasPullingOver = false
+  autopilot_state.wasEscapingOffRoad = false
   autopilot_state.reverseManeuver = nil
   autopilot_state.signalQueueAvoidCarsOff = false
+  autopilot_state.laneChange = nil
+  autopilot_state.laneChangeCommitSent = nil
   autopilot_state.lcSubsystem = (hasLaneCenteringAssistPart()
     and autopilot_state.lcSubsystemPref ~= false) and true or false
   if M.queueLaneCenteringCorrection then M.queueLaneCenteringCorrection(veh, 0) end
@@ -1165,8 +1217,12 @@ autopilot_state.disengage = function(message)
   autopilot_state.stuckReverseDone = false
   autopilot_state.stuckRerouteTried = false
   autopilot_state.wasNudging = false
+  autopilot_state.wasPullingOver = false
+  autopilot_state.wasEscapingOffRoad = false
   autopilot_state.lcSubsystem = false
   autopilot_state.signalQueueAvoidCarsOff = false
+  autopilot_state.laneChange = nil
+  autopilot_state.laneChangeCommitSent = nil
   autopilot_state.slotTimer = 0
   autopilot_state.routeKey = nil
   autopilot_state.noRouteTimer = 0
@@ -1349,8 +1405,10 @@ autopilot_state.refresh = function(dt, veh)
   end
 
   -- Periodically ask the vehicle AI for its next planned lane change.
+  -- Poll often enough that the pre-signal lead time and the early-commit
+  -- point are hit accurately even at highway speed.
   autopilot_state.lcTimer = (autopilot_state.lcTimer or 0) + (dt or 0)
-  if autopilot_state.lcTimer >= 0.8 then
+  if autopilot_state.lcTimer >= 0.25 then
     autopilot_state.lcTimer = 0
     if autopilot_state.lanechange_request_command then
       veh:queueLuaCommand(autopilot_state.lanechange_request_command)
@@ -1359,6 +1417,26 @@ autopilot_state.refresh = function(dt, veh)
   local laneChangeCtx = autopilot_state.laneChange
   if laneChangeCtx and laneChangeCtx.at and (os.clock() - laneChangeCtx.at) > 1.25 then
     laneChangeCtx = nil
+  end
+
+  -- Night state + Auto Headlight Dimming availability for the assist's
+  -- headlight logic: dimming is active when its part is installed and the
+  -- system is on (default-on unless the user explicitly toggled it off).
+  local autopilotNight = false
+  local autopilotDimming = false
+  if type(extra_utils.getPart) == 'function'
+    and extra_utils.getPart("auto_headlight_angelo234") then
+    if not M._auto_headlight_user_set then
+      auto_headlight_system_on = true
+    end
+    autopilotDimming = auto_headlight_system_on and true or false
+  end
+  local coreEnv = rawget(_G, 'core_environment')
+  if type(coreEnv) == 'table' and type(coreEnv.getLightState) == 'function' then
+    local okLight, lightState = pcall(coreEnv.getLightState)
+    if okLight and type(lightState) == 'table' then
+      autopilotNight = lightState.isNight == true or lightState.phase == 'night'
+    end
   end
 
   local decision = nil
@@ -1370,6 +1448,8 @@ autopilot_state.refresh = function(dt, veh)
       userMaxSpeed = autopilot_state.maxSpeed,
       laneChange = laneChangeCtx,
       ev = electrics_values_angelo234,
+      night = autopilotNight,
+      autoHeadlightDimming = autopilotDimming,
       -- Vehicle scanning is only a fallback when sensor data has no stopped
       -- lead match, and the assist only considers it during a stop signal.
       scanVehicles = true,
@@ -1380,6 +1460,23 @@ autopilot_state.refresh = function(dt, veh)
   if autopilot_state.applySignalQueueAvoidCars then
     autopilot_state.applySignalQueueAvoidCars(veh,
       decision and decision.signalQueueVehicle)
+  end
+
+  -- Early lane-change commit: the assist has pre-signalled for the lead
+  -- time and the target lane is clear, so ask the vehicle AI to start its
+  -- planned lane change now instead of at its own late commit point. Sent
+  -- once per planned lane change (keyed by direction + alternate node).
+  if decision and decision.laneChange and decision.laneChange.earlyCommit then
+    local lc = decision.laneChange
+    local commitKey = tostring(lc.dir) .. '|' .. tostring(lc.alternate or '')
+    if autopilot_state.laneChangeCommitSent ~= commitKey then
+      autopilot_state.laneChangeCommitSent = commitKey
+      if autopilot_state.queueLaneChangeCommit then
+        autopilot_state.queueLaneChangeCommit(veh, lc)
+      end
+    end
+  elseif not (decision and decision.laneChange) then
+    autopilot_state.laneChangeCommitSent = nil
   end
 
   if decision and decision.routeDone then
@@ -1458,6 +1555,29 @@ if electrics then electrics.values.throttleOverride = 0; electrics.values.brakeO
     ui_message("Autopilot: reversing to free space")
     return
   end
+  -- Off-road escape (assist decides, extension acts): drive to the planned
+  -- rejoin point on the route at creep speed via a slot traffic target.
+  -- This preempts the ordinary route pursuit/retargeting while the vehicle
+  -- is manoeuvring out of a yard or parking area; when the assist reports
+  -- offRoadBlocked it also sets hold, so applySpeed keeps the car still
+  -- instead of letting the base AI drive into the obstacle.
+  if decision and decision.offRoad and decision.offRoadPoint
+    and not decision.signalStopActive and not decision.hold
+    and not decision.wrongWay then
+    local op = decision.offRoadPoint
+    veh:queueLuaCommand(string.format(
+      "if ai and ai.setSlotTrafficTarget then ai.setSlotTrafficTarget(%f, %f, %f, %f) end",
+      op.x, op.y, op.z or 0, decision.offRoadSpeed or 3))
+    autopilot_state.wasEscapingOffRoad = true
+    return
+  end
+  if autopilot_state.wasEscapingOffRoad
+    and not (decision and decision.offRoad) then
+    -- Back on the route (or the route was cleared): re-engage it normally.
+    autopilot_state.wasEscapingOffRoad = false
+    autopilot_state.routeKey = nil
+  end
+
   if decision and decision.stuckPhase == 'nudge' and decision.escapePoint
     and not decision.wrongWay and (decision.alignment == nil or decision.alignment > -0.2) then
     local ep = decision.escapePoint
@@ -1466,6 +1586,27 @@ if electrics then electrics.values.throttleOverride = 0; electrics.values.brakeO
       ep.x, ep.y, ep.z or 0, decision.escapeSpeed or 1.8))
     autopilot_state.wasNudging = true
     return
+  end
+
+  -- Pull over to the curb at the destination (assist decides, extension
+  -- acts): drive to the planned curb point at creep speed via a slot
+  -- traffic target, exactly like the nudge escape above. The assist marks
+  -- routeDone once stopped there, which disengages above on a later pass.
+  if decision and decision.pullOver and decision.pullOverPoint
+    and not decision.signalStopActive and not decision.hold
+    and not decision.wrongWay and (decision.alignment == nil or decision.alignment > -0.2) then
+    local pp = decision.pullOverPoint
+    veh:queueLuaCommand(string.format(
+      "if ai and ai.setSlotTrafficTarget then ai.setSlotTrafficTarget(%f, %f, %f, %f) end",
+      pp.x, pp.y, pp.z or 0, decision.pullOverSpeed or 3))
+    autopilot_state.wasPullingOver = true
+    return
+  end
+  if autopilot_state.wasPullingOver then
+    -- Pull-over ended without routeDone (e.g. route cleared): re-engage
+    -- the route like after a nudge.
+    autopilot_state.wasPullingOver = false
+    autopilot_state.routeKey = nil
   end
   if autopilot_state.wasNudging then
     -- Nudge finished (moving again or phase passed): re-engage the route.
@@ -1539,10 +1680,26 @@ local function toggleAutopilotSystem()
     return
   end
 
+  local parkProps = extra_utils.getVehicleProperties(veh)
+  local leaveSpot = M._park and M._park.needsExit and parkProps and M._park.needsExit(parkProps)
+  if leaveSpot then
+    local leaveRoute = (M._autopilotAssist and M._autopilotAssist.buildRouteWpList
+      and M._autopilotAssist.buildRouteWpList()) or { target }
+    if not leaveRoute or #leaveRoute == 0 then leaveRoute = { target } end
+    M._park_pending_route = leaveRoute
+    M._park_enabled = true
+    if M._park.startExit(veh, parkProps) then
+      ui_message("Auto Park Assist: leaving the spot, then following the route")
+      return
+    end
+    M._park_pending_route = nil
+    M._park_enabled = false
+  end
+
   -- Never set off against the route direction: the manual AI's first leg
   -- has no wrong-way penalty, so refuse to engage while facing opposite
   -- to the planned route and let the driver turn around first.
-  if M._autopilotAssist and M._autopilotAssist.checkEngageAlignment then
+  if not leaveSpot and M._autopilotAssist and M._autopilotAssist.checkEngageAlignment then
     local ok, alignment = pcall(M._autopilotAssist.checkEngageAlignment, veh)
     if ok and alignment ~= nil and alignment < -0.2 then
       ui_message("Autopilot unavailable: vehicle facing opposite to the route - turn around first")
@@ -1906,6 +2063,17 @@ M.getADASStatus = function()
     auto_park_status = M._park.getStatusText() or "",
     driving_profile = M._dp.getProfileLabel(M._driving_profile),
     driving_profile_name = M._driving_profile,
+    aeb_stage = fcm_system.getStage and fcm_system.getStage() or 'SAFE',
+    blind_spot_left = M._blindSpot and M._blindSpot.getState and M._blindSpot.getState().left or false,
+    blind_spot_right = M._blindSpot and M._blindSpot.getState and M._blindSpot.getState().right or false,
+    acc_stop_go = acc_system.getStopGoPhase and acc_system.getStopGoPhase() or 'cruise',
+    lane_color = M._laneColor or 'grey',
+    hands_on = M._handsOn and M._handsOn.getState and M._handsOn.getState().phase or 'idle',
+    adas_package = M._adasPackage or 'none',
+    hill_descent_active = M._hillDescent and M._hillDescent.isActive and M._hillDescent.isActive() or false,
+    auto_hold_active = M._autoHold and M._autoHold.isActive and M._autoHold.isActive() or false,
+    cross_traffic_active = M._crossTraffic and M._crossTraffic.isActive and M._crossTraffic.isActive() or false,
+    lane_departure = M._laneDeparture or 'none',
   }
 
   -- A single world pose anchors the map, Lane Centering, navigation, LiDAR
@@ -2004,7 +2172,9 @@ M.getADASStatus = function()
     if not graph or (#graph.segments == 0 and now - (autopilot_state.visionRoadBuiltAt or 0) > 2) then
       local okMap, nodes = pcall(function() return map.getMap().nodes end)
       if okMap and nodes then
-        local okGraph, built = pcall(M._visionRoadNetwork.build, nodes)
+        local roadRules = extra_utils.getRoadRules and extra_utils.getRoadRules() or nil
+        local okGraph, built = pcall(M._visionRoadNetwork.build, nodes,
+          roadRules and roadRules.rightHandDrive)
         if okGraph then
           autopilot_state.visionRoadGraph = built
           autopilot_state.visionRoadSelection = nil
@@ -2263,7 +2433,8 @@ M.getADASStatus = function()
                lights = oLights,
                brake = oBrake,
                reverse = oReverse,
-               id = other_props.id
+               id = other_props.id,
+               kind = M._visionVehicleClass and M._visionVehicleClass.forJBeam(jbName) or 'car'
             })
           end
         end
@@ -2292,6 +2463,11 @@ end
 
 -- Parallel parking debug data for the park debug UI app
 M.getParkAssistData = function()
+  if M._park and M._park.refreshDebug and be and be.getPlayerVehicle then
+    local veh = be:getPlayerVehicle(0)
+    local props = veh and extra_utils.getVehicleProperties(veh)
+    if props then pcall(M._park.refreshDebug, props) end
+  end
   if M._park and M._park.getDebugData then
     local ok, data = pcall(M._park.getDebugData)
     if ok and type(data) == 'table' then return data end
@@ -2367,6 +2543,7 @@ timers.ve_fetch_command = [==[
   local _ev = electrics.values
   _p[#_p + 1] = "electrics_values_angelo234 = ('" .. jsonEncode({
     gear = _ev.gear, gearIndex = _ev.gearIndex, reverse = _ev.reverse, dseColor = _ev.dseColor, brake = _ev.brake,
+    ignitionLevel = _ev.ignitionLevel,
     brakelights = _ev.brakelights,
     steering_input = _ev.steering_input, lights_state = _ev.lights_state,
     lowbeam = _ev.lowbeam, highbeam = _ev.highbeam,
@@ -3204,6 +3381,9 @@ local function onUpdate(dt)
       elseif phase == 1 then
         --Update Adaptive Cruise Control
         if extra_utils.getPart("acc_angelo234") and acc_system_on then
+          if M._laneLook and acc_system.setLookaheadPath then
+            acc_system.setLookaheadPath(M._laneLook.samples, M._laneLook.curvature)
+          end
           acc_system.update(timers.other_systems * 2, my_veh, system_params, aeb_params, sensor_state.front)
         end
 
@@ -3217,6 +3397,16 @@ local function onUpdate(dt)
               beeper_params,
               sensor_state.front
             )
+          end
+
+          if (extra_utils.getPart("forward_collision_mitigation_angelo234")
+              or extra_utils.getPart("cross_traffic_alert_angelo234"))
+            and M._crossTraffic then
+            if M._adasBehavior and M._adasBehavior.ignitionOn(electrics_values_angelo234) then
+              M._crossTraffic.update(timers.other_systems * 2, my_veh, veh_props)
+            elseif M._crossTraffic.reset then
+              M._crossTraffic.reset()
+            end
           end
 
           --Update Self-driving Assist
@@ -3263,6 +3453,15 @@ local function onUpdate(dt)
           local lane_centering_state = lane_centering_system.getLaneData()
           local lane_centering_status = lane_centering_state and lane_centering_state.status or nil
           local assist_active = lane_centering_status and lane_centering_status.active
+          M._lcAssistActive = assist_active and true or false
+          if lane_centering_state and lane_centering_state.lane then
+            local lane = lane_centering_state.lane
+            M._laneLook = {
+              samples = lane.path and lane.path.center or nil,
+              curvature = lane.curvature,
+            }
+            M._laneModel = lane
+          end
 
           -- Apply the LC PID delta as a bounded correction on the AI
           -- steering (previously computed but never applied to the car).
@@ -3274,6 +3473,11 @@ local function onUpdate(dt)
             local correction = appliedDelta
             if lcSubsystemActive and M._autopilotAssist and M._autopilotAssist._lcCorrectionFor then
               correction = M._autopilotAssist._lcCorrectionFor(autopilot_state.decision, appliedDelta)
+            end
+            -- The beep comes with lane centering. The steering nudge is the
+            -- optional part, so an older config does not start pushing the wheel.
+            if M._blindSpot and extra_utils.getPart("blind_spot_monitor_angelo234") then
+              correction = correction + M._blindSpot.countersteer(input_steering_angelo234)
             end
             M.queueLaneCenteringCorrection(my_veh, correction)
           elseif M._lcCorrState and M._lcCorrState.sent ~= 0 and M.queueLaneCenteringCorrection then
@@ -3303,6 +3507,8 @@ local function onUpdate(dt)
             M._overtakeAssist.reset()
           end
 
+        if M._brakeAuthority then M._brakeAuthority.apply(my_veh) end
+
         phase = 0
       end
 
@@ -3313,8 +3519,133 @@ local function onUpdate(dt)
   --Update at 10 Hz
   if timers.hsa_system >= 0.1 then
     --Update Hill Start Assist System
-    if extra_utils.getPart("hill_start_assist_angelo234") then
+    local parkBusy = M._park and M._park.isActive and M._park.isActive()
+    if extra_utils.getPart("hill_start_assist_angelo234") and not parkBusy then
       hsa_system.update(timers.hsa_system, my_veh)
+    elseif hsa_system.reset and hsa_system.isActive and hsa_system.isActive() then
+      hsa_system.reset()
+    end
+    if (extra_utils.getPart("hill_descent_assist_angelo234")
+        or extra_utils.getPart("hill_start_assist_angelo234"))
+      and M._hillDescent and not parkBusy then
+      M._hillDescent.update(timers.hsa_system, my_veh)
+    elseif M._hillDescent and M._hillDescent.isActive and M._hillDescent.isActive() then
+      M._hillDescent.reset()
+    end
+    if (extra_utils.getPart("auto_hold_angelo234")
+        or extra_utils.getPart("hill_start_assist_angelo234"))
+      and M._autoHold and not parkBusy then
+      M._autoHold.update(timers.hsa_system, my_veh)
+    elseif M._autoHold and M._autoHold.isActive and M._autoHold.isActive() then
+      M._autoHold.reset()
+    end
+    local slow = veh_props and (veh_props.speed or 0) < 4.5
+    if slow and not parkBusy and M._parkingProximity
+      and M._adasBehavior and M._adasBehavior.ignitionOn(electrics_values_angelo234)
+      and (extra_utils.getPart("parking_sensors_angelo234")
+        or extra_utils.getPart("reverse_collision_mitigation_angelo234")) then
+      local frontDist = sensor_state.front and sensor_state.front[1] or 999
+      local rearDist = sensor_state.rear and sensor_state.rear[2] or 999
+      local reversing = type(electrics_values_angelo234) == 'table'
+        and (electrics_values_angelo234.reverse == 1 or electrics_values_angelo234.reverse == true)
+      M._parkingProximity.update(timers.hsa_system, my_veh, veh_props, frontDist, rearDist,
+        input_steering_angelo234, reversing)
+    elseif M._parkingProximity and M._parkingProximity.reset then
+      M._parkingProximity.reset()
+    end
+    if M._blindSpot and M._adasBehavior and M._adasBehavior.ignitionOn(electrics_values_angelo234)
+      and (extra_utils.getPart("blind_spot_monitor_angelo234")
+        or extra_utils.getPart("lane_centering_assist_system_angelo234")) then
+      M._blindSpot.update(timers.hsa_system, my_veh, veh_props)
+    elseif M._blindSpot and M._blindSpot.reset then
+      M._blindSpot.reset()
+    end
+    local handsEnabled = extra_utils.getPart("hands_on_detection_angelo234")
+      or (extra_utils.getPart("lane_centering_assist_system_angelo234")
+        and extra_utils.getPart("acc_angelo234"))
+    if handsEnabled and M._handsOn then
+      local assisted = M._lcAssistActive and acc_system_on and lane_centering_assist_on
+      M._handsOn.update(timers.hsa_system, my_veh, input_steering_angelo234,
+        veh_props and veh_props.speed or 0, assisted)
+    elseif M._handsOn and M._handsOn.reset then
+      M._handsOn.reset()
+    end
+    if M._adasBehavior and (extra_utils.getPart("lane_departure_warning_angelo234")
+        or extra_utils.getPart("lane_centering_assist_system_angelo234"))
+      and M._laneModel and M._laneModel.offset and not M._lcAssistActive
+      and M._adasBehavior.laneDepartureActive(veh_props and veh_props.speed or 0, electrics_values_angelo234) then
+      local half = (M._laneModel.width or 3.6) * 0.5
+      local blinker = 0
+      local turn = type(electrics_values_angelo234) == 'table' and electrics_values_angelo234.turnsignal
+      if type(turn) == 'number' then
+        if turn > 0.2 then blinker = 1 elseif turn < -0.2 then blinker = -1 end
+      end
+      -- occupiedError is the lane the car is actually in. offset.error is the
+      -- legal lane, so a car parked in another lane of a motorway looked departed.
+      local departure = M._adasBehavior.laneDeparture(
+        type(M._laneModel.offset.occupiedError) == 'number' and M._laneModel.offset.occupiedError or M._laneModel.offset.error,
+        half, blinker)
+      M._laneDeparture = departure
+      M._ldwWave = M._adasBehavior.alertWave(
+        extra_utils.alertChoice(extra_utils.getPart('lane_departure_warning_angelo234') and 'ldw' or 'lc'),
+        'art/sound/proximity_tone_50ms_moderate.wav')
+      if departure ~= 'none' and M._ldwWave and os.clock() - (M._ldwBeep or -100) > 1.5
+        and Engine and Engine.Audio and Engine.Audio.playOnce then
+        Engine.Audio.playOnce('AudioGui', M._ldwWave)
+        M._ldwBeep = os.clock()
+      end
+    else
+      M._laneDeparture = 'none'
+    end
+    if M._brakeAuthority then M._brakeAuthority.apply(my_veh) end
+    if M._adasBehavior and my_veh then
+      local spot = M._blindSpot and M._blindSpot.getState and M._blindSpot.getState() or {}
+      local hands = M._handsOn and M._handsOn.getState and M._handsOn.getState() or {}
+      local hasLane = M._laneModel and M._laneModel.offset and true or false
+      local color = M._adasBehavior.laneColor(hasLane, M._lcAssistActive, M._laneDeparture, hands.stop)
+      M._laneColor = color
+      local packageName = M._adasBehavior.equipmentPackage({
+        aeb = extra_utils.getPart("forward_aeb_angelo234") and true or false,
+        acc = extra_utils.getPart("acc_angelo234") and true or false,
+        centering = extra_utils.getPart("lane_centering_assist_system_angelo234") and true or false,
+        bsm = extra_utils.getPart("blind_spot_monitor_angelo234")
+          or extra_utils.getPart("lane_centering_assist_system_angelo234") and true or false,
+        tsr = extra_utils.getPart("traffic_sign_recognition_angelo234") and true or false,
+        ldw = extra_utils.getPart("lane_departure_warning_angelo234") and true or false,
+        parking = extra_utils.getPart("parking_sensors_angelo234")
+          or extra_utils.getPart("reverse_collision_mitigation_angelo234") and true or false,
+        hands = extra_utils.getPart("hands_on_detection_angelo234") and true or false,
+        predictive = extra_utils.getPart("acc_angelo234") and true or false,
+        rcta = extra_utils.getPart("cross_traffic_alert_angelo234") and true or false,
+      })
+      M._adasPackage = packageName
+      local stopGo = acc_system.getStopGoPhase and acc_system.getStopGoPhase() or 'cruise'
+      local fields = {
+        adasBlindSpotL = spot.left and 1 or 0,
+        adasBlindSpotR = spot.right and 1 or 0,
+        adasStopGo = stopGo,
+        adasLaneColor = color,
+        adasHandsOn = hands.phase or 'idle',
+        adasPackage = packageName,
+        adasHdc = (M._hillDescent and M._hillDescent.isActive and M._hillDescent.isActive()) and 1 or 0,
+        adasAutoHold = (M._autoHold and M._autoHold.isActive and M._autoHold.isActive()) and 1 or 0,
+      }
+      local changed = false
+      M._cockpitSent = M._cockpitSent or {}
+      local parts = {}
+      for key, value in pairs(fields) do
+        if M._cockpitSent[key] ~= value then changed = true end
+        M._cockpitSent[key] = value
+        if type(value) == 'string' then
+          parts[#parts + 1] = string.format('electrics.values.%s=%q', key, value)
+        else
+          parts[#parts + 1] = string.format('electrics.values.%s=%s', key, tostring(value))
+        end
+      end
+      if changed then
+        my_veh:queueLuaCommand('if electrics and electrics.values then '
+          .. table.concat(parts, '; ') .. ' end')
+      end
     end
 
     timers.hsa_system = 0
@@ -3390,7 +3721,18 @@ local function onUpdate(dt)
     M._park.update(dt, my_veh, veh_props)
     local parkState = M._park.getState()
     if parkState == 'complete' or parkState == 'aborted' then
-      M._park_enabled = false
+      if parkState == 'complete' and M._park_pending_route then
+        local pendingRoute = M._park_pending_route
+        M._park_pending_route = nil
+        M._park_enabled = false
+        autopilotEngage(pendingRoute, "Autopilot engaged")
+      else
+        if parkState == 'aborted' and M._park_pending_route then
+          ui_message("Auto Park Assist could not leave the spot")
+        end
+        M._park_pending_route = nil
+        M._park_enabled = false
+      end
     end
   end
 
@@ -4044,6 +4386,8 @@ M.receiveAutopilotLaneChange = function(payload)
       side = side,
       dist = tonumber(payload.dist),
       commit = payload.commit and true or false,
+      pathIdx = tonumber(payload.pathIdx),
+      alternate = payload.alternate,
       at = os.clock(),
     }
   else

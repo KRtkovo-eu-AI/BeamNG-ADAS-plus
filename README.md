@@ -1,9 +1,9 @@
 # Advanced Driver Assistance Systems Plus (ADAS+) for BeamNG
 
-**Version:** 3.1  
+**Version:** 3.2  
 **Author:** KRtekTM, angelo234, Henner4746  
 **First Release:** March 31, 2021  
-**Last Update:** December 15, 2026  
+**Last Update:** December 17, 2026  
 
 ---
 
@@ -229,8 +229,12 @@ On top of the base AI driver, the mod supervises the trip: it turns the indicato
 - Autopilot: wrong-way prevention, lane-change blinkers/caution, traffic-signal handling in all states (red/yellow/green fixtures), weather adaptation, smooth ramped speed control, intersection-deadlock recovery (creep around, reverse to free space, detour reroute), Tesla-style vision (full road network + LiDAR walls)
 - Lane Centering Assist now actually applies its PID steering as a bounded correction on top of the AI steering (previously computed only for the debug UI), runs as a subsystem under Autopilot (toggle during Autopilot switches the subsystem), and its LiDAR lane sensor is rate-limited/time-smoothed and works where road-graph nodes are missing; held lane data extrapolates along curve curvature
 - Automatic parallel parking assistant (scan -> position -> reverse arc, with debug app) and live reverse-camera frame in the Reverse Camera app
-- **KRtekTM's ADAS+ mode v3.1** - December 15, 2026 (latest)
+- **KRtekTM's ADAS+ mode v3.1** - December 15, 2026
 - Improved Autopilot traffic/elevation handling and added WebGL-independent 3D traffic rendering to Autopilot Vision.
+- **KRtekTM's ADAS+ mode v3.2** - December 17, 2026 (latest)
+- Autopilot drives through signals, STOP signs, weather, night lights and off-road escapes, and Autopilot Vision draws curved roads, lane markings, junction arrows and traffic by vehicle category
+- Forward AEB brakes in stages along a predicted arc, with cross-traffic alert, predictive ACC and stop-and-go, blind-spot monitoring, parking sensors, hill descent, auto hold and a shared brake pedal
+- Auto Park finds mapped stalls and gaps between cars (parallel, perpendicular and angled), shows them in the debug app, and pulls out onto the road when a new route is set
 
 ---
 

@@ -1,0 +1,41 @@
+{
+    "fcw_sound_beep_angelo234": {"information":{"authors":"KRtekTM","name":"Beep","value":0},"slotType":"fcw_sound_angelo234"},
+    "fcw_sound_chime_angelo234": {"information":{"authors":"KRtekTM","name":"Chime","value":0},"slotType":"fcw_sound_angelo234"},
+    "fcw_sound_none_angelo234": {"information":{"authors":"KRtekTM","name":"No Sound","value":0},"slotType":"fcw_sound_angelo234"},
+
+    "rcw_sound_beep_angelo234": {"information":{"authors":"KRtekTM","name":"Beep","value":0},"slotType":"rcw_sound_angelo234"},
+    "rcw_sound_chime_angelo234": {"information":{"authors":"KRtekTM","name":"Chime","value":0},"slotType":"rcw_sound_angelo234"},
+    "rcw_sound_none_angelo234": {"information":{"authors":"KRtekTM","name":"No Sound","value":0},"slotType":"rcw_sound_angelo234"},
+
+    "obstacle_sound_beep_angelo234": {"information":{"authors":"KRtekTM","name":"Beep","value":0},"slotType":"obstacle_sound_angelo234"},
+    "obstacle_sound_chime_angelo234": {"information":{"authors":"KRtekTM","name":"Chime","value":0},"slotType":"obstacle_sound_angelo234"},
+    "obstacle_sound_none_angelo234": {"information":{"authors":"KRtekTM","name":"No Sound","value":0},"slotType":"obstacle_sound_angelo234"},
+
+    "bsm_sound_beep_angelo234": {"information":{"authors":"KRtekTM","name":"Beep","value":0},"slotType":"bsm_sound_angelo234"},
+    "bsm_sound_chime_angelo234": {"information":{"authors":"KRtekTM","name":"Chime","value":0},"slotType":"bsm_sound_angelo234"},
+    "bsm_sound_none_angelo234": {"information":{"authors":"KRtekTM","name":"No Sound","value":0},"slotType":"bsm_sound_angelo234"},
+
+    "cta_sound_beep_angelo234": {"information":{"authors":"KRtekTM","name":"Beep","value":0},"slotType":"cta_sound_angelo234"},
+    "cta_sound_chime_angelo234": {"information":{"authors":"KRtekTM","name":"Chime","value":0},"slotType":"cta_sound_angelo234"},
+    "cta_sound_none_angelo234": {"information":{"authors":"KRtekTM","name":"No Sound","value":0},"slotType":"cta_sound_angelo234"},
+
+    "parking_sound_beep_angelo234": {"information":{"authors":"KRtekTM","name":"Beep","value":0},"slotType":"parking_sound_angelo234"},
+    "parking_sound_chime_angelo234": {"information":{"authors":"KRtekTM","name":"Chime","value":0},"slotType":"parking_sound_angelo234"},
+    "parking_sound_none_angelo234": {"information":{"authors":"KRtekTM","name":"No Sound","value":0},"slotType":"parking_sound_angelo234"},
+
+    "ldw_sound_beep_angelo234": {"information":{"authors":"KRtekTM","name":"Beep","value":0},"slotType":"ldw_sound_angelo234"},
+    "ldw_sound_chime_angelo234": {"information":{"authors":"KRtekTM","name":"Chime","value":0},"slotType":"ldw_sound_angelo234"},
+    "ldw_sound_none_angelo234": {"information":{"authors":"KRtekTM","name":"No Sound","value":0},"slotType":"ldw_sound_angelo234"},
+
+    "lc_sound_beep_angelo234": {"information":{"authors":"KRtekTM","name":"Beep","value":0},"slotType":"lc_sound_angelo234"},
+    "lc_sound_chime_angelo234": {"information":{"authors":"KRtekTM","name":"Chime","value":0},"slotType":"lc_sound_angelo234"},
+    "lc_sound_none_angelo234": {"information":{"authors":"KRtekTM","name":"No Sound","value":0},"slotType":"lc_sound_angelo234"},
+
+    "tsr_sound_beep_angelo234": {"information":{"authors":"KRtekTM","name":"Beep","value":0},"slotType":"tsr_sound_angelo234"},
+    "tsr_sound_chime_angelo234": {"information":{"authors":"KRtekTM","name":"Chime","value":0},"slotType":"tsr_sound_angelo234"},
+    "tsr_sound_none_angelo234": {"information":{"authors":"KRtekTM","name":"No Sound","value":0},"slotType":"tsr_sound_angelo234"},
+
+    "reversecam_sound_beep_angelo234": {"information":{"authors":"KRtekTM","name":"Beep","value":0},"slotType":"reversecam_sound_angelo234"},
+    "reversecam_sound_chime_angelo234": {"information":{"authors":"KRtekTM","name":"Chime","value":0},"slotType":"reversecam_sound_angelo234"},
+    "reversecam_sound_none_angelo234": {"information":{"authors":"KRtekTM","name":"No Sound","value":0},"slotType":"reversecam_sound_angelo234"}
+}
