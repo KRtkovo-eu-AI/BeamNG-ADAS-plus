@@ -1,0 +1,10 @@
+{
+    "parking_sensors_angelo234": {
+        "information":{
+            "authors":"angelo234",
+            "name":"Parking Sensors",
+            "value":180,
+        },
+        "slotType" : "parking_sensors_angelo234",
+    },
+}

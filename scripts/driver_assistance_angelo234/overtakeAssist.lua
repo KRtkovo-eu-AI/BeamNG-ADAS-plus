@@ -8,6 +8,7 @@
 local M = {}
 
 local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
+local behavior = require('scripts/driver_assistance_angelo234/adasBehavior')
 local logger = require('scripts/driver_assistance_angelo234/logger')
 
 local abs = math.abs
@@ -54,6 +55,7 @@ local function checkAdjacentLaneClear(veh_props, direction, lane_width)
   local my_dir = veh_props.dir
   local check_x = direction * lane_width * 1.2
   local half_lane = lane_width * 0.6
+  local gap_ahead, gap_behind = 1e9, 1e9
 
   for i = 0, be:getObjectCount() - 1 do
     local other = be:getObject(i)
@@ -65,11 +67,18 @@ local function checkAdjacentLaneClear(veh_props, direction, lane_width)
         local local_y = rel:dot(my_dir)
         if local_y > LANE_CHECK_BEHIND and local_y < LANE_CHECK_RADIUS then
           if abs(local_x - check_x) < half_lane then
-            return false, "vehicle blocking lane"
+            if local_y >= 0 then
+              gap_ahead = min(gap_ahead, local_y)
+            else
+              gap_behind = min(gap_behind, -local_y)
+            end
           end
         end
       end
     end
+  end
+  if not behavior.laneChangeAffordable(gap_ahead, gap_behind, veh_props.speed) then
+    return false, "vehicle blocking lane"
   end
   return true, nil
 end

@@ -1,6 +1,57 @@
 local M = {}
 
 local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
+local behavior = require('scripts/driver_assistance_angelo234/adasBehavior')
+local brakes = require('scripts/driver_assistance_angelo234/brakeAuthority')
+
+local brake_cmd = 0
+local aeb_stage = 'SAFE'
+
+local function alongClosing(my_props, other_props)
+  if not my_props or not my_props.dir or not my_props.velocity or not other_props or not other_props.velocity then
+    return 0
+  end
+  return math.max(0, behavior.alongTrackClosing(
+    my_props.velocity.x, my_props.velocity.y,
+    other_props.velocity.x, other_props.velocity.y,
+    my_props.dir.x, my_props.dir.y))
+end
+
+local function arcPosition(props, time, rel, out, useYaw)
+  local base = rel == 'front' and props.front_pos or props.center_pos
+  if not base then
+    out:set(0, 0, 0)
+    return out
+  end
+  local yaw = 0
+  if useYaw then yaw = rawget(_G, 'angular_speed_angelo234') or 0 end
+  local vx = props.velocity and props.velocity.x or 0
+  local vy = props.velocity and props.velocity.y or 0
+  local x, y = behavior.predictArcXY(base.x, base.y, vx, vy, yaw, 0, 0, time)
+  out:set(x, y, 0)
+  return out
+end
+
+local function footprintGap(my_props, other_props)
+  if not my_props or not other_props or not my_props.front_pos or not other_props.center_pos
+    or not my_props.dir or not my_props.dir_right or not other_props.dir then
+    return nil
+  end
+  local od = other_props.dir
+  local olen = math.sqrt(od.x * od.x + od.y * od.y)
+  if olen < 1e-6 then return nil end
+  local dx, dy = od.x / olen, od.y / olen
+  local rx, ry = dy, -dx
+  local mx = my_props.half_x or 0.9
+  local right = my_props.dir_right
+  local samples = {
+    {my_props.front_pos.x, my_props.front_pos.y},
+    {my_props.front_pos.x + right.x * mx, my_props.front_pos.y + right.y * mx},
+    {my_props.front_pos.x - right.x * mx, my_props.front_pos.y - right.y * mx},
+  }
+  return behavior.bumperGap(samples, other_props.center_pos.x, other_props.center_pos.y,
+    dx, dy, rx, ry, other_props.half_y or 2.2, other_props.half_x or 0.9)
+end
 
 --ready = system not doing anything
 --braking = AEB active
@@ -44,8 +95,9 @@ local _my_pos_future, _other_pos_future
 --my_x/my_y/my_z: own bounding box, computed once by the caller and reused
 --for every candidate vehicle (it does not change between candidates).
 local function checkIfCarsIntersectAtTTC(my_veh_props, other_veh_props, data, lateral_acc_to_avoid_collision, my_x, my_y, my_z)
-  --Calculate TTC
-  local vel_rel = (my_veh_props.velocity - other_veh_props.velocity):length()
+  -- Closing speed along our heading. A crossing car is not a forward-AEB
+  -- target; cross-traffic alert owns that case.
+  local vel_rel = alongClosing(my_veh_props, other_veh_props)
   local speed_rel = my_veh_props.speed - other_veh_props.speed
 
   --Deactivate system if this car is slower than other car
@@ -56,8 +108,8 @@ local function checkIfCarsIntersectAtTTC(my_veh_props, other_veh_props, data, la
   --Capping to 5 seconds to prevent too much error in predicting position
   local ttc = math.min(data.distance / vel_rel, 5)
 
-  local my_veh_pos_future = extra_utils.getFuturePositionXYInto(my_veh_props, ttc, "front", _my_pos_future or vec3())
-  local other_veh_pos_future = extra_utils.getFuturePositionXYInto(other_veh_props, ttc, "center", _other_pos_future or vec3())
+  local my_veh_pos_future = arcPosition(my_veh_props, ttc, "front", _my_pos_future or vec3(), true)
+  local other_veh_pos_future = arcPosition(other_veh_props, ttc, "center", _other_pos_future or vec3(), false)
   _my_pos_future, _other_pos_future = my_veh_pos_future, other_veh_pos_future
 
 
@@ -96,7 +148,9 @@ local function getVehicleCollidingWith(dt, my_veh_props, data_table)
     --Other vehicle properties (sensorSystem already resolved them this poll)
     local other_veh_props = data.other_veh_props or extra_utils.getVehicleProperties(data.other_veh)
 
-    local this_rel_vel = (my_veh_props.velocity - other_veh_props.velocity):length()
+    local this_rel_vel = alongClosing(my_veh_props, other_veh_props)
+    local body_gap = footprintGap(my_veh_props, other_veh_props)
+    if body_gap and body_gap < data.distance then data.distance = body_gap end
 
     local overlap = checkIfCarsIntersectAtTTC(my_veh_props, other_veh_props, data, 0.1, my_x, my_y, my_z)
 
@@ -126,7 +180,9 @@ local function getVehicleCollidingWithInLane(dt, my_veh_props, data_table, later
     local other_veh_props = data.other_veh_props or extra_utils.getVehicleProperties(data.other_veh)
     local other_half_x = other_veh_props.half_x or other_veh_props.bb:getHalfExtents().x
 
-    local this_rel_vel = (my_veh_props.velocity - other_veh_props.velocity):length()
+    local this_rel_vel = alongClosing(my_veh_props, other_veh_props)
+    local body_gap = footprintGap(my_veh_props, other_veh_props)
+    if body_gap and body_gap < (data.distance or 9999) then data.distance = body_gap end
 
     if this_rel_vel > my_speed then
       this_rel_vel = my_speed * (my_speed / this_rel_vel)
@@ -234,51 +290,64 @@ local function disableAdaptiveCruiseControl()
   end
 end
 
-local function performEmergencyBraking(dt, veh, aeb_params, time_before_braking, speed)
-  --If throttle or brake is highly requested then override braking.
+local function publishStage(veh, stage)
+  if not veh or stage == aeb_stage then return end
+  aeb_stage = stage
+  local code = stage == 'FULL' and 3 or stage == 'PARTIAL' and 2 or stage == 'WARNING' and 1 or 0
+  veh:queueLuaCommand(string.format(
+    'if electrics and electrics.values then electrics.values.adasAebState = %d end', code))
+end
+
+local function performEmergencyBraking(dt, veh, aeb_params, time_before_braking, speed, stage, rel_vel, distance, full_decel)
+  --If throttle is highly requested then the driver is taking over.
   --With Autopilot engaged those inputs come from the AI, not the driver:
   --they must not cancel emergency braking, or the AI (which drives with
   --avoidCars off) accelerates straight through whatever is ahead.
-  if not autopilot_mode_active_angelo234 and (input_throttle_angelo234 > 0.5 or input_brake_angelo234 > 0.3) then
+  if not autopilot_mode_active_angelo234 and input_throttle_angelo234 > 0.5 then
     if system_state == "braking" then
-      veh:queueLuaCommand("electrics.values.brakeOverride = nil")
+      brakes.demand('aeb', nil)
       veh:queueLuaCommand("electrics.values.throttleOverride = nil")
       system_state = "ready"
+      brake_cmd = 0
     end
+    publishStage(veh, 'SAFE')
     return
+  end
+
+  if not autopilot_mode_active_angelo234
+    and behavior.driverBrakingCovers(rel_vel, distance, input_brake_angelo234, full_decel)
+    and (stage == 'FULL' or stage == 'PARTIAL') then
+    stage = 'WARNING'
   end
 
   --Stop car completely if below certain speed regardless of sensor information
   if system_state == "braking" and speed < aeb_params.brake_till_stop_speed then
-    veh:queueLuaCommand("electrics.values.brakeOverride = 1")
+    brakes.demand('aeb', 20, 1)
+    publishStage(veh, 'FULL')
     return
   end
 
-  --debugDrawer:drawTextAdvanced((my_veh_props.front_pos + my_veh_props.dir * 2), String("Time till braking: " .. tostring(time_before_braking)),  ColorF(1,1,1,1), true, false, ColorI(0,0,0,192))
+  local target = stage == 'FULL' and 1 or stage == 'PARTIAL' and 0.45 or 0
+  local jerk_up = stage == 'FULL' and 8 or 3.2
+  brake_cmd = behavior.jerkStep(brake_cmd, target, dt, jerk_up, 2.4)
+  publishStage(veh, stage)
 
-  --Maximum Braking
-  if time_before_braking <= 0 then
+  if target > 0 and brake_cmd > 0.04 then
     if input_throttle_angelo234 > 0.1 then
       veh:queueLuaCommand("electrics.values.throttleOverride = 0")
     end
-    veh:queueLuaCommand("electrics.values.brakeOverride = 1")
-
-    --Turn off Adaptive Cruise Control
-    disableAdaptiveCruiseControl()
-
+    brakes.demand('aeb', 20, brake_cmd)
+    if stage == 'FULL' then disableAdaptiveCruiseControl() end
     system_state = "braking"
-
     release_brake_confidence_level = 0
   else
     release_brake_confidence_level = release_brake_confidence_level + 1
-
-    --Only release brakes if confident
-    if release_brake_confidence_level >= 5 then
+    if release_brake_confidence_level >= 5 and brake_cmd <= 0.04 then
       if system_state == "braking" then
-        veh:queueLuaCommand("electrics.values.brakeOverride = nil")
+        brakes.demand('aeb', nil)
         veh:queueLuaCommand("electrics.values.throttleOverride = nil")
-
         system_state = "ready"
+        brake_cmd = 0
       end
     end
   end
@@ -305,10 +374,10 @@ local function holdBrakes(veh, veh_props, aeb_params)
     if system_state == "braking" then
       --When coming to a stop with system activated, release brakes but apply parking brake in arcade mode :P
       if gearbox_mode_angelo234.previousGearboxBehavior == "realistic" then
-        veh:queueLuaCommand("electrics.values.brakeOverride = 1")
+        brakes.demand('aeb', 20, 1)
       else
         --Release brake and apply parking brake
-        veh:queueLuaCommand("electrics.values.brakeOverride = nil")
+        brakes.demand('aeb', nil)
         veh:queueLuaCommand("input.event('parkingbrake', 1, 2)")
       end
       veh:queueLuaCommand("electrics.values.throttleOverride = nil")
@@ -320,7 +389,7 @@ local function holdBrakes(veh, veh_props, aeb_params)
   --If vehicle held by brake after AEB and user modulates throttle or brake pedal then release brakes
   if system_state == "holding" and (input_throttle_angelo234 > 0 or input_brake_angelo234 > 0) then
     if gearbox_mode_angelo234.previousGearboxBehavior == "realistic" then
-      veh:queueLuaCommand("electrics.values.brakeOverride = nil")
+      brakes.demand('aeb', nil)
     else
       veh:queueLuaCommand("input.event('parkingbrake', 0, 2)")
     end
@@ -346,9 +415,11 @@ local function update(dt, veh, system_params, aeb_params, beeper_params, front_s
   if in_reverse == nil or in_reverse == 1 or gear_selected == nil
     or gear_selected == 'P' then
     if system_state ~= "ready" then
-      veh:queueLuaCommand("electrics.values.brakeOverride = nil")
+      brakes.demand('aeb', nil)
       veh:queueLuaCommand("electrics.values.throttleOverride = nil")
       system_state = "ready"
+      brake_cmd = 0
+      publishStage(veh, 'SAFE')
     end
     return
   end
@@ -388,18 +459,31 @@ local function update(dt, veh, system_params, aeb_params, beeper_params, front_s
   end
 
   local time_before_braking = calculateTimeBeforeBraking(distance, vel_rel, system_params, aeb_params)
+  local full_decel = math.min(10, system_params.gravity or 9.81) * (system_params.fwd_friction_coeff or 0.8)
+  local margin = math.min(aeb_params.braking_distance_leeway or 2, 4)
+  local stage = behavior.aebStage(distance, vel_rel, full_decel, 0.55, margin, 1.15)
+  if stage == 'SAFE' and time_before_braking <= 0.65 and vel_rel > 0.5 and distance < 80 then
+    stage = 'WARNING'
+  end
 
   if extra_utils.getPart("forward_aeb_angelo234") then
     --Use distance, relative velocity, and max acceleration to determine when to apply emergency braking
-    performEmergencyBraking(dt, veh, aeb_params, time_before_braking, veh_props.speed)
+    performEmergencyBraking(dt, veh, aeb_params, time_before_braking, veh_props.speed, stage, vel_rel, distance, full_decel)
+  else
+    publishStage(veh, stage)
+    brakes.demand('aeb', nil)
   end
 
   if extra_utils.getPart("forward_collision_warning_angelo234") then
     --At low speeds don't sound beepers
-    if veh_props.speed > 11.11 then
+    if veh_props.speed > 11.11 and (stage == 'WARNING' or stage == 'PARTIAL' or stage == 'FULL') then
       soundBeepers(dt, time_before_braking, vel_rel, beeper_params)
     end
   end
+end
+
+function M.getStage()
+  return aeb_stage
 end
 
 M.update = update

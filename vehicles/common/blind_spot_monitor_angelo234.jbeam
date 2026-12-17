@@ -1,0 +1,10 @@
+{
+    "blind_spot_monitor_angelo234": {
+        "information":{
+            "authors":"angelo234",
+            "name":"Blind Spot Monitor",
+            "value":200,
+        },
+        "slotType" : "blind_spot_monitor_angelo234",
+    },
+}

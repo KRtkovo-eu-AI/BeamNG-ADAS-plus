@@ -98,6 +98,14 @@ M._autopilotAssist = loadModule('autopilotAssist')
 M._inputActionRegistration = loadModule('inputActionRegistration')
 M._autopilotVisionVehicleLayer = loadModule('autopilotVisionVehicleLayer')
 M._visionVehicleClass = loadModule('visionVehicleClass')
+M._adasBehavior = loadModule('adasBehavior')
+M._brakeAuthority = loadModule('brakeAuthority')
+M._crossTraffic = loadModule('crossTrafficAlert')
+M._blindSpot = loadModule('blindSpotMonitor')
+M._parkingProximity = loadModule('parkingProximity')
+M._hillDescent = loadModule('hillDescentAssist')
+M._autoHold = loadModule('autoHold')
+M._handsOn = loadModule('handsOnDetection')
 
 local first_update = true
 
@@ -2039,6 +2047,17 @@ M.getADASStatus = function()
     auto_park_status = M._park.getStatusText() or "",
     driving_profile = M._dp.getProfileLabel(M._driving_profile),
     driving_profile_name = M._driving_profile,
+    aeb_stage = fcm_system.getStage and fcm_system.getStage() or 'SAFE',
+    blind_spot_left = M._blindSpot and M._blindSpot.getState and M._blindSpot.getState().left or false,
+    blind_spot_right = M._blindSpot and M._blindSpot.getState and M._blindSpot.getState().right or false,
+    acc_stop_go = acc_system.getStopGoPhase and acc_system.getStopGoPhase() or 'cruise',
+    lane_color = M._laneColor or 'grey',
+    hands_on = M._handsOn and M._handsOn.getState and M._handsOn.getState().phase or 'idle',
+    adas_package = M._adasPackage or 'none',
+    hill_descent_active = M._hillDescent and M._hillDescent.isActive and M._hillDescent.isActive() or false,
+    auto_hold_active = M._autoHold and M._autoHold.isActive and M._autoHold.isActive() or false,
+    cross_traffic_active = M._crossTraffic and M._crossTraffic.isActive and M._crossTraffic.isActive() or false,
+    lane_departure = M._laneDeparture or 'none',
   }
 
   -- A single world pose anchors the map, Lane Centering, navigation, LiDAR
@@ -3340,6 +3359,9 @@ local function onUpdate(dt)
       elseif phase == 1 then
         --Update Adaptive Cruise Control
         if extra_utils.getPart("acc_angelo234") and acc_system_on then
+          if M._laneLook and acc_system.setLookaheadPath then
+            acc_system.setLookaheadPath(M._laneLook.samples, M._laneLook.curvature)
+          end
           acc_system.update(timers.other_systems * 2, my_veh, system_params, aeb_params, sensor_state.front)
         end
 
@@ -3353,6 +3375,12 @@ local function onUpdate(dt)
               beeper_params,
               sensor_state.front
             )
+          end
+
+          if (extra_utils.getPart("forward_collision_mitigation_angelo234")
+              or extra_utils.getPart("cross_traffic_alert_angelo234"))
+            and M._crossTraffic then
+            M._crossTraffic.update(timers.other_systems * 2, my_veh, veh_props)
           end
 
           --Update Self-driving Assist
@@ -3399,6 +3427,15 @@ local function onUpdate(dt)
           local lane_centering_state = lane_centering_system.getLaneData()
           local lane_centering_status = lane_centering_state and lane_centering_state.status or nil
           local assist_active = lane_centering_status and lane_centering_status.active
+          M._lcAssistActive = assist_active and true or false
+          if lane_centering_state and lane_centering_state.lane then
+            local lane = lane_centering_state.lane
+            M._laneLook = {
+              samples = lane.path and lane.path.center or nil,
+              curvature = lane.curvature,
+            }
+            M._laneModel = lane
+          end
 
           -- Apply the LC PID delta as a bounded correction on the AI
           -- steering (previously computed but never applied to the car).
@@ -3410,6 +3447,11 @@ local function onUpdate(dt)
             local correction = appliedDelta
             if lcSubsystemActive and M._autopilotAssist and M._autopilotAssist._lcCorrectionFor then
               correction = M._autopilotAssist._lcCorrectionFor(autopilot_state.decision, appliedDelta)
+            end
+            -- The beep comes with lane centering. The steering nudge is the
+            -- optional part, so an older config does not start pushing the wheel.
+            if M._blindSpot and extra_utils.getPart("blind_spot_monitor_angelo234") then
+              correction = correction + M._blindSpot.countersteer(input_steering_angelo234)
             end
             M.queueLaneCenteringCorrection(my_veh, correction)
           elseif M._lcCorrState and M._lcCorrState.sent ~= 0 and M.queueLaneCenteringCorrection then
@@ -3439,6 +3481,8 @@ local function onUpdate(dt)
             M._overtakeAssist.reset()
           end
 
+        if M._brakeAuthority then M._brakeAuthority.apply(my_veh) end
+
         phase = 0
       end
 
@@ -3449,8 +3493,123 @@ local function onUpdate(dt)
   --Update at 10 Hz
   if timers.hsa_system >= 0.1 then
     --Update Hill Start Assist System
-    if extra_utils.getPart("hill_start_assist_angelo234") then
+    local parkBusy = M._park and M._park.isActive and M._park.isActive()
+    if extra_utils.getPart("hill_start_assist_angelo234") and not parkBusy then
       hsa_system.update(timers.hsa_system, my_veh)
+    elseif hsa_system.reset and hsa_system.isActive and hsa_system.isActive() then
+      hsa_system.reset()
+    end
+    if (extra_utils.getPart("hill_descent_assist_angelo234")
+        or extra_utils.getPart("hill_start_assist_angelo234"))
+      and M._hillDescent and not parkBusy then
+      M._hillDescent.update(timers.hsa_system, my_veh)
+    elseif M._hillDescent and M._hillDescent.isActive and M._hillDescent.isActive() then
+      M._hillDescent.reset()
+    end
+    if (extra_utils.getPart("auto_hold_angelo234")
+        or extra_utils.getPart("hill_start_assist_angelo234"))
+      and M._autoHold and not parkBusy then
+      M._autoHold.update(timers.hsa_system, my_veh)
+    elseif M._autoHold and M._autoHold.isActive and M._autoHold.isActive() then
+      M._autoHold.reset()
+    end
+    local slow = veh_props and (veh_props.speed or 0) < 4.5
+    if slow and not parkBusy and M._parkingProximity
+      and (extra_utils.getPart("parking_sensors_angelo234")
+        or extra_utils.getPart("reverse_collision_mitigation_angelo234")) then
+      local frontDist = sensor_state.front and sensor_state.front[1] or 999
+      local rearDist = sensor_state.rear and sensor_state.rear[2] or 999
+      local reversing = type(electrics_values_angelo234) == 'table'
+        and (electrics_values_angelo234.reverse == 1 or electrics_values_angelo234.reverse == true)
+      M._parkingProximity.update(timers.hsa_system, my_veh, veh_props, frontDist, rearDist,
+        input_steering_angelo234, reversing)
+    elseif M._parkingProximity and M._parkingProximity.reset then
+      M._parkingProximity.reset()
+    end
+    if M._blindSpot and (extra_utils.getPart("blind_spot_monitor_angelo234")
+        or extra_utils.getPart("lane_centering_assist_system_angelo234")) then
+      M._blindSpot.update(timers.hsa_system, my_veh, veh_props)
+    elseif M._blindSpot and M._blindSpot.reset then
+      M._blindSpot.reset()
+    end
+    local handsEnabled = extra_utils.getPart("hands_on_detection_angelo234")
+      or (extra_utils.getPart("lane_centering_assist_system_angelo234")
+        and extra_utils.getPart("acc_angelo234"))
+    if handsEnabled and M._handsOn then
+      local assisted = M._lcAssistActive and acc_system_on and lane_centering_assist_on
+      M._handsOn.update(timers.hsa_system, my_veh, input_steering_angelo234,
+        veh_props and veh_props.speed or 0, assisted)
+    elseif M._handsOn and M._handsOn.reset then
+      M._handsOn.reset()
+    end
+    if M._adasBehavior and (extra_utils.getPart("lane_departure_warning_angelo234")
+        or extra_utils.getPart("lane_centering_assist_system_angelo234"))
+      and M._laneModel and M._laneModel.offset and not M._lcAssistActive then
+      local half = (M._laneModel.width or 3.6) * 0.5
+      local blinker = 0
+      local turn = type(electrics_values_angelo234) == 'table' and electrics_values_angelo234.turnsignal
+      if type(turn) == 'number' then
+        if turn > 0.2 then blinker = 1 elseif turn < -0.2 then blinker = -1 end
+      end
+      local departure = M._adasBehavior.laneDeparture(M._laneModel.offset.error, half, blinker)
+      M._laneDeparture = departure
+      if departure ~= 'none' and os.clock() - (M._ldwBeep or -100) > 1.5
+        and Engine and Engine.Audio and Engine.Audio.playOnce then
+        Engine.Audio.playOnce('AudioGui', 'art/sound/proximity_tone_50ms_moderate.wav')
+        M._ldwBeep = os.clock()
+      end
+    else
+      M._laneDeparture = 'none'
+    end
+    if M._brakeAuthority then M._brakeAuthority.apply(my_veh) end
+    if M._adasBehavior and my_veh then
+      local spot = M._blindSpot and M._blindSpot.getState and M._blindSpot.getState() or {}
+      local hands = M._handsOn and M._handsOn.getState and M._handsOn.getState() or {}
+      local hasLane = M._laneModel and M._laneModel.offset and true or false
+      local color = M._adasBehavior.laneColor(hasLane, M._lcAssistActive, M._laneDeparture, hands.stop)
+      M._laneColor = color
+      local packageName = M._adasBehavior.equipmentPackage({
+        aeb = extra_utils.getPart("forward_aeb_angelo234") and true or false,
+        acc = extra_utils.getPart("acc_angelo234") and true or false,
+        centering = extra_utils.getPart("lane_centering_assist_system_angelo234") and true or false,
+        bsm = extra_utils.getPart("blind_spot_monitor_angelo234")
+          or extra_utils.getPart("lane_centering_assist_system_angelo234") and true or false,
+        tsr = extra_utils.getPart("traffic_sign_recognition_angelo234") and true or false,
+        ldw = extra_utils.getPart("lane_departure_warning_angelo234") and true or false,
+        parking = extra_utils.getPart("parking_sensors_angelo234")
+          or extra_utils.getPart("reverse_collision_mitigation_angelo234") and true or false,
+        hands = extra_utils.getPart("hands_on_detection_angelo234") and true or false,
+        predictive = extra_utils.getPart("acc_angelo234") and true or false,
+        rcta = extra_utils.getPart("cross_traffic_alert_angelo234") and true or false,
+      })
+      M._adasPackage = packageName
+      local stopGo = acc_system.getStopGoPhase and acc_system.getStopGoPhase() or 'cruise'
+      local fields = {
+        adasBlindSpotL = spot.left and 1 or 0,
+        adasBlindSpotR = spot.right and 1 or 0,
+        adasStopGo = stopGo,
+        adasLaneColor = color,
+        adasHandsOn = hands.phase or 'idle',
+        adasPackage = packageName,
+        adasHdc = (M._hillDescent and M._hillDescent.isActive and M._hillDescent.isActive()) and 1 or 0,
+        adasAutoHold = (M._autoHold and M._autoHold.isActive and M._autoHold.isActive()) and 1 or 0,
+      }
+      local changed = false
+      M._cockpitSent = M._cockpitSent or {}
+      local parts = {}
+      for key, value in pairs(fields) do
+        if M._cockpitSent[key] ~= value then changed = true end
+        M._cockpitSent[key] = value
+        if type(value) == 'string' then
+          parts[#parts + 1] = string.format('electrics.values.%s=%q', key, value)
+        else
+          parts[#parts + 1] = string.format('electrics.values.%s=%s', key, tostring(value))
+        end
+      end
+      if changed then
+        my_veh:queueLuaCommand('if electrics and electrics.values then '
+          .. table.concat(parts, '; ') .. ' end')
+      end
     end
 
     timers.hsa_system = 0

@@ -18,6 +18,38 @@
       </div>
     </div>
 
+    <div class="section">
+      <div class="section-title">Cockpit</div>
+      <div class="detail-row">
+        <span>Package</span>
+        <span>{{ vm.adas_package }}</span>
+      </div>
+      <div class="detail-row">
+        <span>Forward brake</span>
+        <span>{{ vm.aeb_stage }}</span>
+      </div>
+      <div class="detail-row">
+        <span>Lane</span>
+        <span class="lane-swatch" ng-class="'lane-' + vm.lane_color">{{ vm.lane_color }}</span>
+      </div>
+      <div class="detail-row">
+        <span>Stop and go</span>
+        <span>{{ vm.acc_stop_go }}</span>
+      </div>
+      <div class="detail-row">
+        <span>Blind spot</span>
+        <span>{{ vm.blind_spot_left ? 'L ' : '' }}{{ vm.blind_spot_right ? 'R' : '' }}{{ (!vm.blind_spot_left && !vm.blind_spot_right) ? 'clear' : '' }}</span>
+      </div>
+      <div class="detail-row">
+        <span>Hands</span>
+        <span ng-class="{ 'status-bad': vm.hands_on === 'stopping', 'status-warn': vm.hands_on === 'warn' || vm.hands_on === 'urgent' }">{{ vm.hands_on }}</span>
+      </div>
+      <div class="detail-row" ng-if="vm.hill_descent_active || vm.auto_hold_active || vm.cross_traffic_active">
+        <span>Hold</span>
+        <span>{{ vm.hill_descent_active ? 'descent ' : '' }}{{ vm.auto_hold_active ? 'auto ' : '' }}{{ vm.cross_traffic_active ? 'cross' : '' }}</span>
+      </div>
+    </div>
+
     <!-- Driving Profile Selector -->
     <div class="section">
       <div class="section-title">Driving Profile</div>

@@ -15,7 +15,14 @@
             ["acc_angelo234", ["acc_angelo234"], [], "acc_angelo234", "Adaptive Cruise Control"],
             ["hill_start_assist_angelo234", ["hill_start_assist_angelo234"], [], "hill_start_assist_angelo234", "Hill Start Assist"],
             ["auto_headlight_angelo234", ["auto_headlight_angelo234"], [], "auto_headlight_angelo234", "Auto Headlight Dimming"],
-            ["traffic_sign_recognition_angelo234", ["traffic_sign_recognition_angelo234"], [], "traffic_sign_recognition_angelo234", "Traffic Sign Recognition"]
+            ["traffic_sign_recognition_angelo234", ["traffic_sign_recognition_angelo234"], [], "traffic_sign_recognition_angelo234", "Traffic Sign Recognition"],
+            ["blind_spot_monitor_angelo234", ["blind_spot_monitor_angelo234"], [], "blind_spot_monitor_angelo234", "Blind Spot Monitor"],
+            ["cross_traffic_alert_angelo234", ["cross_traffic_alert_angelo234"], [], "cross_traffic_alert_angelo234", "Cross Traffic Alert"],
+            ["parking_sensors_angelo234", ["parking_sensors_angelo234"], [], "parking_sensors_angelo234", "Parking Sensors"],
+            ["hill_descent_assist_angelo234", ["hill_descent_assist_angelo234"], [], "hill_descent_assist_angelo234", "Hill Descent Assist"],
+            ["auto_hold_angelo234", ["auto_hold_angelo234"], [], "auto_hold_angelo234", "Auto Hold"],
+            ["lane_departure_warning_angelo234", ["lane_departure_warning_angelo234"], [], "lane_departure_warning_angelo234", "Lane Departure Warning"],
+            ["hands_on_detection_angelo234", ["hands_on_detection_angelo234"], [], "hands_on_detection_angelo234", "Hands On Detection"]
         ]
     }
 }

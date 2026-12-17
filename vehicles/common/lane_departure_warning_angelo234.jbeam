@@ -1,0 +1,10 @@
+{
+    "lane_departure_warning_angelo234": {
+        "information":{
+            "authors":"angelo234",
+            "name":"Lane Departure Warning",
+            "value":150,
+        },
+        "slotType" : "lane_departure_warning_angelo234",
+    },
+}

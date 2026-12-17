@@ -1,0 +1,10 @@
+{
+    "auto_hold_angelo234": {
+        "information":{
+            "authors":"angelo234",
+            "name":"Auto Hold",
+            "value":150,
+        },
+        "slotType" : "auto_hold_angelo234",
+    },
+}
