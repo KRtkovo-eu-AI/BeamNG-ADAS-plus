@@ -2543,6 +2543,7 @@ timers.ve_fetch_command = [==[
   local _ev = electrics.values
   _p[#_p + 1] = "electrics_values_angelo234 = ('" .. jsonEncode({
     gear = _ev.gear, gearIndex = _ev.gearIndex, reverse = _ev.reverse, dseColor = _ev.dseColor, brake = _ev.brake,
+    ignitionLevel = _ev.ignitionLevel,
     brakelights = _ev.brakelights,
     steering_input = _ev.steering_input, lights_state = _ev.lights_state,
     lowbeam = _ev.lowbeam, highbeam = _ev.highbeam,
@@ -3401,7 +3402,11 @@ local function onUpdate(dt)
           if (extra_utils.getPart("forward_collision_mitigation_angelo234")
               or extra_utils.getPart("cross_traffic_alert_angelo234"))
             and M._crossTraffic then
-            M._crossTraffic.update(timers.other_systems * 2, my_veh, veh_props)
+            if M._adasBehavior and M._adasBehavior.ignitionOn(electrics_values_angelo234) then
+              M._crossTraffic.update(timers.other_systems * 2, my_veh, veh_props)
+            elseif M._crossTraffic.reset then
+              M._crossTraffic.reset()
+            end
           end
 
           --Update Self-driving Assist
@@ -3536,6 +3541,7 @@ local function onUpdate(dt)
     end
     local slow = veh_props and (veh_props.speed or 0) < 4.5
     if slow and not parkBusy and M._parkingProximity
+      and M._adasBehavior and M._adasBehavior.ignitionOn(electrics_values_angelo234)
       and (extra_utils.getPart("parking_sensors_angelo234")
         or extra_utils.getPart("reverse_collision_mitigation_angelo234")) then
       local frontDist = sensor_state.front and sensor_state.front[1] or 999
@@ -3547,7 +3553,8 @@ local function onUpdate(dt)
     elseif M._parkingProximity and M._parkingProximity.reset then
       M._parkingProximity.reset()
     end
-    if M._blindSpot and (extra_utils.getPart("blind_spot_monitor_angelo234")
+    if M._blindSpot and M._adasBehavior and M._adasBehavior.ignitionOn(electrics_values_angelo234)
+      and (extra_utils.getPart("blind_spot_monitor_angelo234")
         or extra_utils.getPart("lane_centering_assist_system_angelo234")) then
       M._blindSpot.update(timers.hsa_system, my_veh, veh_props)
     elseif M._blindSpot and M._blindSpot.reset then
@@ -3565,18 +3572,26 @@ local function onUpdate(dt)
     end
     if M._adasBehavior and (extra_utils.getPart("lane_departure_warning_angelo234")
         or extra_utils.getPart("lane_centering_assist_system_angelo234"))
-      and M._laneModel and M._laneModel.offset and not M._lcAssistActive then
+      and M._laneModel and M._laneModel.offset and not M._lcAssistActive
+      and M._adasBehavior.laneDepartureActive(veh_props and veh_props.speed or 0, electrics_values_angelo234) then
       local half = (M._laneModel.width or 3.6) * 0.5
       local blinker = 0
       local turn = type(electrics_values_angelo234) == 'table' and electrics_values_angelo234.turnsignal
       if type(turn) == 'number' then
         if turn > 0.2 then blinker = 1 elseif turn < -0.2 then blinker = -1 end
       end
-      local departure = M._adasBehavior.laneDeparture(M._laneModel.offset.error, half, blinker)
+      -- occupiedError is the lane the car is actually in. offset.error is the
+      -- legal lane, so a car parked in another lane of a motorway looked departed.
+      local departure = M._adasBehavior.laneDeparture(
+        type(M._laneModel.offset.occupiedError) == 'number' and M._laneModel.offset.occupiedError or M._laneModel.offset.error,
+        half, blinker)
       M._laneDeparture = departure
-      if departure ~= 'none' and os.clock() - (M._ldwBeep or -100) > 1.5
+      M._ldwWave = M._adasBehavior.alertWave(
+        extra_utils.alertChoice(extra_utils.getPart('lane_departure_warning_angelo234') and 'ldw' or 'lc'),
+        'art/sound/proximity_tone_50ms_moderate.wav')
+      if departure ~= 'none' and M._ldwWave and os.clock() - (M._ldwBeep or -100) > 1.5
         and Engine and Engine.Audio and Engine.Audio.playOnce then
-        Engine.Audio.playOnce('AudioGui', 'art/sound/proximity_tone_50ms_moderate.wav')
+        Engine.Audio.playOnce('AudioGui', M._ldwWave)
         M._ldwBeep = os.clock()
       end
     else

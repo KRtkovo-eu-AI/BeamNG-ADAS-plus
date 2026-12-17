@@ -6,5 +6,9 @@
             "value":200,
         },
         "slotType" : "blind_spot_monitor_angelo234",
+        "slots2": [
+            ["name", "allowTypes", "denyTypes", "default", "description"],
+            ["bsm_sound_angelo234", ["bsm_sound_angelo234"], [], "bsm_sound_beep_angelo234", "Warning Sound"]
+        ]
     },
 }

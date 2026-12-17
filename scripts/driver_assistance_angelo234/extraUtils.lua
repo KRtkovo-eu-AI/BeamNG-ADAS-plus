@@ -1183,6 +1183,44 @@ local function onClientPostStartMission(levelpath)
 end
 
 M.getPart = getPart
+
+local adas_behavior_sounds = nil
+
+local function alertChoice(id)
+  if not adas_behavior_sounds then
+    adas_behavior_sounds = require('scripts/driver_assistance_angelo234/adasBehavior')
+  end
+  local vehData = resolvePlayerVehData()
+  if not vehData then return 'beep' end
+  if not (part_cache.valid and part_cache.set ~= nil and part_cache.vehData == vehData) then
+    part_cache.set = collectInstalledParts(vehData)
+    part_cache.vehData = vehData
+    part_cache.valid = true
+  end
+  local choice = adas_behavior_sounds.alertChoice(id, part_cache.set)
+  if choice ~= 'beep' or part_cache.set[id .. '_sound_beep_angelo234'] then
+    return choice
+  end
+  -- The slot was cleared in the vehicle config. A missing key still means
+  -- the jbeam default, which is the original beep.
+  local slotId = id .. '_sound_angelo234'
+  local parts = type(vehData.config) == 'table' and vehData.config.parts or nil
+  if type(parts) == 'table' then
+    local chosen = parts[slotId]
+    if chosen == nil then
+      for key, partName in pairs(parts) do
+        if key == slotId or (type(key) == 'string' and key:sub(-#slotId - 1) == '/' .. slotId) then
+          chosen = partName
+          break
+        end
+      end
+    end
+    if chosen == '' or chosen == 'none' then return 'none' end
+  end
+  return 'beep'
+end
+
+M.alertChoice = alertChoice
 M.getVehicleProperties = getVehicleProperties
 M.toNormXYVec = toNormXYVec
 M.getFuturePosition = getFuturePosition

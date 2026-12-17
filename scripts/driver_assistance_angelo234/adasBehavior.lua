@@ -420,6 +420,41 @@ function M.handsOnStep(state, dt, steer, speed, assisted)
   return {phase = 'idle', timer = timer, stop = false}
 end
 
+-- BeamNG ignitionLevel: 0 off, 1 accessory, 2 run, 3 crank. Warnings stay
+-- silent until the key is in run. A missing level is off, so a payload that
+-- forgot the field cannot keep a parked car chirping.
+function M.ignitionOn(values)
+  if type(values) ~= 'table' then
+    values = rawget(_G, 'electrics_values_angelo234')
+  end
+  if type(values) ~= 'table' then return false end
+  local level = tonumber(values.ignitionLevel)
+  return level ~= nil and level >= 2
+end
+
+M.CHIME_WAVE = 'art/sound/chime.wav'
+
+-- Installed sound part for one assistant. Missing parts keep the original
+-- beep, so an older configuration does not go silent.
+function M.alertChoice(id, installed)
+  if type(id) ~= 'string' or type(installed) ~= 'table' then return 'beep' end
+  if installed[id .. '_sound_chime_angelo234'] then return 'chime' end
+  if installed[id .. '_sound_none_angelo234'] then return 'none' end
+  return 'beep'
+end
+
+function M.alertWave(choice, beepPath)
+  if choice == 'none' then return nil end
+  if choice == 'chime' then return M.CHIME_WAVE end
+  return beepPath
+end
+
+-- Lane departure is a moving-car warning. Sitting in another lane of a wide
+-- road, with the key off, is not a departure.
+function M.laneDepartureActive(speed, values)
+  return M.ignitionOn(values) and (tonumber(speed) or 0) >= 10
+end
+
 -- offset is metres to the right of the lane centre. blinkerSign +1 is right.
 function M.laneDeparture(offset, halfWidth, blinkerSign)
   if type(offset) ~= 'number' or type(halfWidth) ~= 'number' or halfWidth <= 0.4 then

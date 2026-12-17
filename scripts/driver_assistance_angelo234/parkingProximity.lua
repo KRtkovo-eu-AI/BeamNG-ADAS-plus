@@ -45,6 +45,11 @@ local function sideClearance(props, steerAngle)
   return best
 end
 
+local function parkingWave(beepPath)
+  local id = extra_utils.getPart('parking_sensors_angelo234') and 'parking' or 'rcw'
+  return behavior.alertWave(extra_utils.alertChoice(id), beepPath)
+end
+
 local function scanRear(props)
   if not be or not be.getObjectCount or not props.velocity then return false end
   local dlen = math.sqrt(props.dir.x ^ 2 + props.dir.y ^ 2)
@@ -76,7 +81,7 @@ end
 
 function M.update(dt, veh, props, frontDist, rearDist, steer, reversing)
   rear_warning = false
-  if not props or (props.speed or 0) > 4.5 then
+  if not behavior.ignitionOn() or not props or (props.speed or 0) > 4.5 then
     brakes.demand('park', nil)
     return
   end
@@ -92,15 +97,20 @@ function M.update(dt, veh, props, frontDist, rearDist, steer, reversing)
   end
   local nearest = math.min(forwardGap or 999, math.max(side, 0))
   beep_timer = beep_timer + (dt or 0)
-  if nearest < 2.4 and beep_timer > math.max(0.08, nearest * 0.18)
+  -- A stopped car in Drive is not parking. The front ray is still live on a
+  -- motorway and must not chirp at a guardrail, the road, or a phantom hit.
+  local maneuvering = reversing or (props.speed or 0) > 0.4
+  local nearWave = parkingWave('art/sound/proximity_tone_50ms_moderate.wav')
+  if maneuvering and nearWave and nearest < 2.4 and beep_timer > math.max(0.08, nearest * 0.18)
     and Engine and Engine.Audio and Engine.Audio.playOnce then
-    Engine.Audio.playOnce('AudioGui', 'art/sound/proximity_tone_50ms_moderate.wav')
+    Engine.Audio.playOnce('AudioGui', nearWave)
     beep_timer = 0
   end
   if scanRear(props) then
     rear_warning = true
-    if os.clock() - last_rear_warn > 1.4 and Engine and Engine.Audio and Engine.Audio.playOnce then
-      Engine.Audio.playOnce('AudioGui', 'art/sound/proximity_tone_50ms_loud.wav')
+    local rearWave = parkingWave('art/sound/proximity_tone_50ms_loud.wav')
+    if rearWave and os.clock() - last_rear_warn > 1.4 and Engine and Engine.Audio and Engine.Audio.playOnce then
+      Engine.Audio.playOnce('AudioGui', rearWave)
       last_rear_warn = os.clock()
     end
   end

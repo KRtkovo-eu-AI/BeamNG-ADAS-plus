@@ -6,5 +6,9 @@
             "value":250,
         },
         "slotType" : "obstacle_aeb_angelo234",
+        "slots2": [
+            ["name", "allowTypes", "denyTypes", "default", "description"],
+            ["obstacle_sound_angelo234", ["obstacle_sound_angelo234"], [], "obstacle_sound_beep_angelo234", "Warning Sound"]
+        ]
     },
 }

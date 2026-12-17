@@ -68,8 +68,9 @@ function M.update(dt, veh, props)
   local now = os.clock()
   if threat then
     hold_until = now + 0.4
-    if now - last_beep > 1.2 and Engine and Engine.Audio and Engine.Audio.playOnce then
-      Engine.Audio.playOnce('AudioGui', 'art/sound/proximity_tone_50ms_loud.wav')
+    local wave = behavior.alertWave(extra_utils.alertChoice('cta'), 'art/sound/proximity_tone_50ms_loud.wav')
+    if wave and behavior.ignitionOn() and now - last_beep > 1.2 and Engine and Engine.Audio and Engine.Audio.playOnce then
+      Engine.Audio.playOnce('AudioGui', wave)
       last_beep = now
     end
   end

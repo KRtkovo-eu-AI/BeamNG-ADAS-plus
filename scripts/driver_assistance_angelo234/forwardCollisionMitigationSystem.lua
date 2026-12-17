@@ -258,13 +258,18 @@ end
 local beeper_timer = 0
 
 local function soundBeepers(dt, time_before_braking, vel_rel, beeper_params)
+  local wave = behavior.alertWave(extra_utils.alertChoice('fcw'), 'art/sound/proximity_tone_50ms_loud.wav')
+  if not wave then
+    beeper_timer = 0
+    return
+  end
   beeper_timer = beeper_timer + dt
 
   --Sound warning tone before braking
   if time_before_braking <= 0.65 then --* (math.min(0.5 + vel_rel / 30.0, 1.0)) then
     --
     if beeper_timer >= 1.0 / beeper_params.fwd_warning_tone_hertz then
-      Engine.Audio.playOnce('AudioGui','art/sound/proximity_tone_50ms_loud.wav')
+      Engine.Audio.playOnce('AudioGui', wave)
       beeper_timer = 0
     end
   end
@@ -476,7 +481,7 @@ local function update(dt, veh, system_params, aeb_params, beeper_params, front_s
 
   if extra_utils.getPart("forward_collision_warning_angelo234") then
     --At low speeds don't sound beepers
-    if veh_props.speed > 11.11 and (stage == 'WARNING' or stage == 'PARTIAL' or stage == 'FULL') then
+    if behavior.ignitionOn() and veh_props.speed > 11.11 and (stage == 'WARNING' or stage == 'PARTIAL' or stage == 'FULL') then
       soundBeepers(dt, time_before_braking, vel_rel, beeper_params)
     end
   end

@@ -6,5 +6,9 @@
             "value":200,
         },
         "slotType" : "cross_traffic_alert_angelo234",
+        "slots2": [
+            ["name", "allowTypes", "denyTypes", "default", "description"],
+            ["cta_sound_angelo234", ["cta_sound_angelo234"], [], "cta_sound_beep_angelo234", "Warning Sound"]
+        ]
     },
 }

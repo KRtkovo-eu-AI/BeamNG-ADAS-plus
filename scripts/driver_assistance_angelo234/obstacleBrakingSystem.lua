@@ -4,6 +4,7 @@
 local M = {}
 
 local extra_utils = require('scripts/driver_assistance_angelo234/extraUtils')
+local behavior = require('scripts/driver_assistance_angelo234/adasBehavior')
 local virtual_lidar = require('scripts/driver_assistance_angelo234/virtualLidar')
 
 local OBSTACLE_LIDAR_MAX_RAYS = 200
@@ -186,10 +187,15 @@ local function calculateTimeBeforeBraking(distance, speed, system_params, aeb_pa
 end
 
 local function soundBeepers(dt, beeper_params)
+  local wave = behavior.alertWave(extra_utils.alertChoice('obstacle'), 'art/sound/proximity_tone_50ms_loud.wav')
+  if not behavior.ignitionOn() or not wave then
+    beeper_timer = 0
+    return
+  end
   if system_state == "braking" then
     beeper_timer = beeper_timer + dt
     if beeper_timer >= 1.0 / beeper_params.fwd_warning_tone_hertz then
-      Engine.Audio.playOnce('AudioGui', 'art/sound/proximity_tone_50ms_loud.wav')
+      Engine.Audio.playOnce('AudioGui', wave)
       beeper_timer = 0
     end
   else

@@ -57,8 +57,10 @@ function M.update(dt, veh, props)
   end
   local sign = blinkerSign()
   local warned = (sign > 0 and right_occupied) or (sign < 0 and left_occupied)
-  if warned and os.clock() - last_beep > 1.6 and Engine and Engine.Audio and Engine.Audio.playOnce then
-    Engine.Audio.playOnce('AudioGui', 'art/sound/proximity_tone_50ms_moderate.wav')
+  local wave = behavior.alertWave(extra_utils.alertChoice('bsm'), 'art/sound/proximity_tone_50ms_moderate.wav')
+  if warned and wave and behavior.ignitionOn() and os.clock() - last_beep > 1.6
+    and Engine and Engine.Audio and Engine.Audio.playOnce then
+    Engine.Audio.playOnce('AudioGui', wave)
     last_beep = os.clock()
   end
 end
