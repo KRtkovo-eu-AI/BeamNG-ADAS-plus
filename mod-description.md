@@ -4,7 +4,7 @@
 
 This mod adds advanced driver assistance systems you would typically find in today's modern vehicles. These systems can be added to any vehicle (vanilla and modded) and now include the expanded ADAS+ suite maintained by KRtekTM and angelo234, with contributions by Henner4746.
 
-ADAS+ 3.1 expands the suite with obstacle-collision automatic braking, a 12-phase LiDAR pack with point-cloud export/streaming, lane-centering steering support (also as an Autopilot subsystem), automatic parallel parking, a live reverse camera, full autopilot, and WebGL-independent 3D traffic rendering in Autopilot Vision.
+ADAS+ 3.2 expands the suite with obstacle-collision automatic braking, a 12-phase LiDAR pack with point-cloud export/streaming, lane-centering steering support (also as an Autopilot subsystem), automatic parking into mapped and gap stalls, a live reverse camera, full autopilot, and WebGL-independent 3D traffic rendering in Autopilot Vision. Forward braking is staged, cruise control looks ahead through curves, and the cabin reports blind spots, lane departure and hands on the wheel.
 
 ---
 
