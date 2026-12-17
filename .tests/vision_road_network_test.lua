@@ -21,6 +21,9 @@ describe('Autopilot Vision minimap road graph', function()
     })
     expect(#graph.segments).toEqual(1)
     expect(graph.segments[1].r1 >= 1.5 and graph.segments[1].r2 >= 1.5).toEqual(true)
+    -- endpoint node ids are preserved for UI-side road chaining/curvature
+    expect((graph.segments[1].n1 == 'a' and graph.segments[1].n2 == 'b')
+      or (graph.segments[1].n1 == 'b' and graph.segments[1].n2 == 'a')).toEqual(true)
   end)
 
   it('queries links that cross the visible range even when both nodes are far away', function()

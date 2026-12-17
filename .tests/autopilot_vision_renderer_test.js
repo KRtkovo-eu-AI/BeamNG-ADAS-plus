@@ -16,7 +16,7 @@ function renderFixture(relativePath, status, renderOptions) {
   const initialWidth = options.width == null ? 800 : options.width;
   const initialHeight = options.height == null ? 450 : options.height;
   const calls = {
-    texts: [], strokes: [], fills: [], wheels: [], masks: [], drawImages: [],
+    texts: [], strokes: [], fills: [], fillPaths: [], wheels: [], masks: [], drawImages: [],
     tintOperations: [], transforms: [], engineLua: [], trafficFrames: [],
     trafficRendererOptions: null, trafficDisposed: false
   };
@@ -56,7 +56,11 @@ function renderFixture(relativePath, status, renderOptions) {
         };
         if (key === 'fill') return () => {
           if (target.globalCompositeOperation === 'destination-out') calls.masks.push(currentPath.slice());
-          else calls.fills.push(target.fillStyle);
+          else {
+            calls.fills.push(target.fillStyle);
+            calls.fillPaths.push({surface: target.surface, style: target.fillStyle,
+              path: currentPath.slice()});
+          }
         };
         if (key === 'stroke') return () => calls.strokes.push({
           style: target.strokeStyle,
@@ -107,6 +111,7 @@ function renderFixture(relativePath, status, renderOptions) {
     }
   };
   const listeners = {};
+  const timeouts = [];
   const windowObject = {
     devicePixelRatio: options.dpr == null ? 1 : options.dpr,
     performance: {now: () => 500},
@@ -155,9 +160,20 @@ function renderFixture(relativePath, status, renderOptions) {
       this.width = 0;
       this.height = 0;
     },
-    bngApi: {engineLua(source) { calls.engineLua.push(source); }},
+    bngApi: {engineLua(source, callback) {
+      calls.engineLua.push(source);
+      if (typeof callback !== 'function') return;
+      if (source.includes('getADASStatus ~= nil')) callback(true);
+      else if (source.includes('getADASVisionRoadData()') && options.roads) {
+        callback({roads: options.roads, count: options.roads.length,
+          total: options.roads.length});
+      }
+    }},
     performance: windowObject.performance,
-    setTimeout() { return ++timerId; },
+    setTimeout(callback, delay) {
+      timeouts.push({callback, delay: delay || 0});
+      return ++timerId;
+    },
     clearTimeout() {},
     setInterval() { return ++timerId; },
     clearInterval() {},
@@ -182,6 +198,15 @@ function renderFixture(relativePath, status, renderOptions) {
     $on(name, callback) { listeners[name] = callback; return () => {}; }
   };
   directive.controller[directive.controller.length - 1](scope, {find: () => [canvas]});
+  if (options.roads) {
+    // Run the initial probe timer so the fixture roads reach the app exactly
+    // like the bounded engine poll does in game.
+    for (let drain = 0; drain < 10; drain++) {
+      const idx = timeouts.findIndex(t => t.delay <= 250);
+      if (idx < 0) break;
+      timeouts.splice(idx, 1)[0].callback();
+    }
+  }
   assert.equal(typeof listeners.messageFromEngine, 'function', 'renderer registers engine status listener');
   listeners.messageFromEngine({}, status);
   assert.equal(typeof frameCallback, 'function', 'renderer schedules canvas frame');
@@ -603,6 +628,31 @@ for (const relativePath of [
 ]) {
   assert.ok(fs.existsSync(path.join(root, relativePath)),
     `the 3D renderer dependency exists locally: ${relativePath}`);
+}
+
+for (const file of rendererFiles) {
+  const curvedCalls = renderFixture(file, {
+    vision_pose: pose,
+    vision_lane_world: lane,
+    lane_width: 3.5,
+    autopilot_active: true,
+    ego_len: 4.5, ego_wid: 1.9, ego_hei: 1.5
+  }, {roads: [
+    {id: 'n1|n2', n1: 'n1', n2: 'n2', x1: 0, y1: 20, z1: 0, x2: 0, y2: 40, z2: 0,
+      r1: 3.5, r2: 3.5, d1: 1, d2: 2, drivability: 1},
+    {id: 'n2|n3', n1: 'n2', n2: 'n3', x1: 0, y1: 40, z1: 0, x2: 5, y2: 60, z2: 0,
+      r1: 3.5, r2: 3.5, d1: 2, d2: 2, drivability: 1},
+    {id: 'n3|n4', n1: 'n3', n2: 'n4', x1: 5, y1: 60, z1: 0, x2: 15, y2: 80, z2: 0,
+      r1: 3.5, r2: 3.5, d1: 2, d2: 1, drivability: 1},
+  ]});
+  const subdivided = curvedCalls.fillPaths.filter(fill => fill.path.length >= 10);
+  assert.ok(subdivided.length > 0,
+    `${file} renders chained road links as subdivided curved strips, not straight quads`);
+  const source = fs.readFileSync(path.join(root, file), 'utf8');
+  assert.match(source, /catmullRomPoint\(p0, a, b, p3/,
+    `${file} subdivides road centrelines with Catmull-Rom interpolation`);
+  assert.match(source, /smoothPathPoints\(pathLocal\(state\.vision_route_world, pose\), 2\)/,
+    `${file} smooths the blue route band like the lane-centering centreline`);
 }
 
 console.log('Autopilot Vision 3D traffic, ego-layer, elevation-filter, and legacy fixture checks passed');

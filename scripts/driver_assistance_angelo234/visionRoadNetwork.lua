@@ -57,6 +57,9 @@ function M.build(nodes)
             local p1, p2 = node.pos, other.pos
             local segment = {
               id = key,
+              -- Endpoint node ids let the UI chain links into continuous
+              -- (curved) roads instead of drawing isolated straight quads.
+              n1 = a, n2 = b,
               x1 = p1.x, y1 = p1.y, z1 = p1.z or 0,
               x2 = p2.x, y2 = p2.y, z2 = p2.z or 0,
               r1 = radius(node.radius), r2 = radius(other.radius),
