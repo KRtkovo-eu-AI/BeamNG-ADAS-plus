@@ -483,6 +483,85 @@ local function actualBlinkerDir(ev)
   return 0
 end
 
+-- Actual headlight state from electrics values (pure): 0 off, 1 low beam,
+-- 2 high beam, nil when the values carry no usable light information.
+local function actualLightsState(ev)
+  if type(ev) ~= 'table' then return nil end
+  local v = ev.lights_state
+  if v == nil then v = ev.lights end
+  if type(v) == 'string' then
+    local s = v:lower()
+    if s == 'off' then return 0 elseif s == 'high' then return 2 elseif s == 'low' or s == 'on' then return 1 end
+    return nil
+  elseif type(v) == 'boolean' then
+    return v and 1 or 0
+  elseif isNum(tonumber(v)) then
+    local n = tonumber(v)
+    if n >= 2 then return 2 elseif n >= 1 then return 1 else return 0 end
+  end
+  if ev.highbeam == true or ev.highbeam == 1 then return 2 end
+  if ev.lowbeam == true or ev.lowbeam == 1 or ev.lowhighbeam == true or ev.lowhighbeam == 1 then return 1 end
+  return nil
+end
+
+-- Whether the hazard (warn) signal is currently on, from electrics values
+-- (pure): true/false, or nil when only the pulsing `hazard` value exists
+-- (it is 0 during the off half of every blink cycle, so it cannot prove
+-- the warn state either way).
+local function actualHazardOn(ev)
+  if type(ev) ~= 'table' then return nil end
+  if ev.hazard_enabled ~= nil then
+    return ev.hazard_enabled == true or ev.hazard_enabled == 1
+  end
+  if actualBlinkerDir(ev) == 'hazard' then return true end
+  return nil
+end
+
+-- Target headlight state while Autopilot is active (pure): always at
+-- least low beam; high beam at night. With Auto Headlight Dimming active
+-- the dimming module owns the 1<->2 switching at night, so Autopilot only
+-- ensures the lights are on (state 2 arms the dimming logic) and then
+-- leaves 1/2 entirely to it. Returns nil when no command is needed.
+local function autopilotLightsTarget(actual, isNight, dimmingActive)
+  if isNight then
+    if dimmingActive and actual ~= nil and actual > 0 then return nil end
+    return 2
+  end
+  return 1
+end
+
+-- Emergency-braking hazard step (pure state machine): strong deceleration
+-- from speed switches the hazards on for the braking manoeuvre; they stay
+-- on while rolling and for 2 s after the car stops, then switch off.
+local function emergencyHazardStep(hazard, speed, dt, now)
+  if type(hazard) ~= 'table' then return false end
+  speed = max(0, tonumber(speed) or 0)
+  dt = clamp(tonumber(dt) or 0, 0, 0.5)
+  now = tonumber(now) or os.clock()
+  local prev = tonumber(hazard.previousSpeed)
+  local triggered = false
+  if prev ~= nil and dt > 0.03 and prev >= 8 and speed < prev then
+    triggered = ((prev - speed) / dt) >= 4.5
+  end
+  hazard.previousSpeed = speed
+  if triggered then
+    hazard.active = true
+    hazard.stoppedSince = speed <= 0.5 and now or nil
+  end
+  if hazard.active then
+    if speed > 0.5 then
+      hazard.stoppedSince = nil
+    else
+      if hazard.stoppedSince == nil then hazard.stoppedSince = now end
+      if now - hazard.stoppedSince >= 2.0 then
+        hazard.active = false
+        hazard.stoppedSince = nil
+      end
+    end
+  end
+  return hazard.active and true or false
+end
+
 -- Graduated response while Autopilot is stopped mid-route with no signal
 -- hold (e.g. waiting to turn left across an oncoming vehicle that is also
 -- stuck turning): wait briefly, creep around the blocker, reverse a
@@ -668,6 +747,11 @@ local S = {
   finalApproach = false,
   exactTarget = nil,    -- {x,y,z} numbers, captured while a route exists
   laneChangeSignal = nil, -- {key, dir, since} indicator lead-time tracking for the pending lane change
+  hazard = { active = false, stoppedSince = nil, previousSpeed = nil,
+    owned = false, sent = nil, sentAt = -9 }, -- emergency-braking hazards
+  lightsSent = nil,     -- last headlight state commanded by Autopilot
+  lightsSentAt = -9,
+  nightHighSent = false, -- high beam already requested once to arm dimming
   decision = nil,
 }
 M._state = S
@@ -687,10 +771,14 @@ local function blinkerActivationDist(speed)
   return clamp(40 + (speed or 0) * 4.0, 60, 140)
 end
 
-local function applyBlinker(veh, dir, ev)
+local function applyBlinker(veh, dir, ev, forceResend)
   S.blinker = dir
   local actual = actualBlinkerDir(ev)
-  if actual == 'hazard' then return end
+  -- forceResend is used right after Autopilot switched its own hazards off:
+  -- the electrics snapshot still shows the hazard state from before that
+  -- command, but the queued hazard-off runs first, so the desired
+  -- indicator can (and must) be sent immediately behind it.
+  if actual == 'hazard' and not forceResend then return end
   if actual ~= nil then
     if actual == dir then
       S.blinkerSent = dir
@@ -714,6 +802,81 @@ local function applyBlinker(veh, dir, ev)
   S.blinkerSentAt = os.clock()
 end
 
+-- Headlights while Autopilot is active: send only on a real mismatch (or
+-- once when the electrics snapshot has no light information), so the
+-- Auto Headlight Dimming module is not fought every update cycle.
+local function applyLights(veh, state, ev)
+  if not veh or state == nil then return end
+  local actual = actualLightsState(ev)
+  if actual ~= nil then
+    if actual == state then
+      S.lightsSent = state
+      return
+    end
+    if S.lightsSent == state and (os.clock() - S.lightsSentAt) < 0.3 then return end
+  elseif S.lightsSent == state then
+    return
+  end
+  queueCmd(veh, string.format("if electrics and electrics.setLightsState then electrics.setLightsState(%d) end", state))
+  S.lightsSent = state
+  S.lightsSentAt = os.clock()
+end
+
+local function applyHazards(veh, on, ev)
+  if not veh then return end
+  local actual = actualHazardOn(ev)
+  if actual ~= nil then
+    if actual == on then
+      S.hazard.sent = on
+      return
+    end
+    if S.hazard.sent == on and (os.clock() - S.hazard.sentAt) < 0.3 then return end
+  elseif S.hazard.sent == on then
+    return
+  end
+  queueCmd(veh, string.format(
+    "if electrics and electrics.set_warn_signal then electrics.set_warn_signal(%s) end",
+    on and 'true' or 'false'))
+  S.hazard.sent = on
+  S.hazard.sentAt = os.clock()
+end
+
+-- Drive the emergency hazards for this update (returns true while hazards
+-- should be shown). Hazards the driver switched on before the emergency
+-- are left alone and are never switched off by Autopilot.
+local function updateHazards(veh, active, ev)
+  if active then
+    local actual = actualHazardOn(ev)
+    if actual == true and not S.hazard.owned and S.hazard.sent ~= true then
+      return true -- pre-existing driver hazards; do not claim ownership
+    end
+    applyHazards(veh, true, ev)
+    if S.hazard.sent == true then S.hazard.owned = true end
+    return true
+  end
+  if S.hazard.owned then
+    applyHazards(veh, false, ev)
+    S.hazard.owned = false
+  end
+  return false
+end
+
+-- Night/darkness from GE core_environment (ctx.night may override it in
+-- tests or when the extension already resolved it).
+local function readIsNight(ctx)
+  if ctx and type(ctx.night) == 'boolean' then return ctx.night end
+  local env = rawget(_G, 'core_environment')
+  if type(env) == 'table' and type(env.getLightState) == 'function' then
+    local ok, state = pcall(env.getLightState)
+    if ok and type(state) == 'table' then
+      if type(state.isNight) == 'boolean' then return state.isNight end
+      if state.phase == 'night' then return true end
+      if state.phase == 'day' then return false end
+    end
+  end
+  return false
+end
+
 function M.stopBlinker(veh)
   S.blinker = 0
   S.blinkerSent = 0
@@ -725,6 +888,16 @@ function M.stopBlinker(veh)
 end
 
 local function resetEffects(veh)
+  -- Switch off only hazards Autopilot itself switched on; hazards the
+  -- driver enabled independently are left exactly as they are.
+  if S.hazard and S.hazard.owned then
+    applyHazards(veh, false, nil)
+  end
+  S.hazard = { active = false, stoppedSince = nil, previousSpeed = nil,
+    owned = false, sent = nil, sentAt = -9 }
+  S.lightsSent = nil
+  S.lightsSentAt = -9
+  S.nightHighSent = false
   M.stopBlinker(veh)
   S.briefStops = {}
   S.activeStop = nil
@@ -1394,6 +1567,15 @@ function M.update(dt, ctx)
 
   local speed = (props and props.speed) or 0
 
+  -- Emergency-braking hazards -------------------------------------------------
+  -- Strong deceleration from speed switches the hazard lights on for the
+  -- manoeuvre (and briefly after stopping); updateHazards below owns the
+  -- lamp commands so a pre-existing driver hazard is never taken over.
+  local hazardWasActive = S.hazard.active and true or false
+  local hazardActive = emergencyHazardStep(S.hazard, speed, stepDt, os.clock())
+  local hazardJustEnded = hazardWasActive and not hazardActive
+  decision.hazards = hazardActive or nil
+
   -- Off-road escape -----------------------------------------------------------
   -- When the vehicle is well off the planned route (yard, parking lot, ...),
   -- do not let the base AI cut straight back to its first waypoint through
@@ -1488,9 +1670,8 @@ function M.update(dt, ctx)
     S.weatherLabel = weather.label
     if veh then
       queueCmd(veh, string.format("if ai and ai.setAggression then ai.setAggression(%.3f) end", weather.aggression))
-      if weather.label ~= 'dry' then
-        queueCmd(veh, "if electrics and electrics.setLightsState then electrics.setLightsState(1) end")
-      end
+      -- Headlights are owned by the lights logic below (low beam always
+      -- while Autopilot is active, high beam at night).
     end
     if first and ui_message then
       local names = { dry = 'dry', rain = 'rain', snow = 'snow/ice', fog = 'fog', ['rain+fog'] = 'rain and fog', ['snow+fog'] = 'snow and fog' }
@@ -1501,6 +1682,28 @@ function M.update(dt, ctx)
   if weather.capMs < huge then
     decision.speedCapMs = min(decision.speedCapMs, weather.capMs)
   end
+
+  -- Headlights ----------------------------------------------------------------
+  -- Autopilot always drives with lights on: low beam by day/in bad weather,
+  -- high beam at night. When Auto Headlight Dimming is active it owns the
+  -- 1<->2 switching after Autopilot has requested high beam once (that is
+  -- what arms the dimming logic), so Autopilot does not fight it afterwards.
+  local isNight = readIsNight(ctx)
+  local dimmingActive = ctx.autoHeadlightDimming and true or false
+  local actualLights = actualLightsState(ctx.ev)
+  local lightsTarget = autopilotLightsTarget(actualLights, isNight, dimmingActive)
+  if isNight and dimmingActive and lightsTarget == nil and not S.nightHighSent then
+    lightsTarget = 2 -- one request to arm the dimming system
+  end
+  if not isNight then S.nightHighSent = false end
+  if veh and lightsTarget ~= nil then
+    applyLights(veh, lightsTarget, ctx.ev)
+    if lightsTarget == 2 and isNight and dimmingActive then
+      S.nightHighSent = true
+    end
+  end
+  decision.night = isNight or nil
+  decision.lightsState = lightsTarget or actualLights
 
   -- Traffic signals ---------------------------------------------------------
   local signal = checkSignal(veh, props, route)
@@ -1737,8 +1940,21 @@ function M.update(dt, ctx)
   -- Always drive the indicator from here, including during a planned lane
   -- change: applyBlinker only sends on a real mismatch, so it pre-signals
   -- before the AI starts moving over and repairs the lamp if the AI's
-  -- auto-cancel toggles it off mid-manoeuvre. (Hazards are left alone.)
-  if veh then applyBlinker(veh, finalBlinkerDir, ctx.ev) end
+  -- auto-cancel toggles it off mid-manoeuvre. While the emergency hazards
+  -- are on they replace the indicator; when they switch off, the desired
+  -- indicator (turn/lane-change/pull-over above) is restored right behind
+  -- the hazard-off command.
+  if veh then
+    if hazardActive then
+      updateHazards(veh, true, ctx.ev)
+    elseif hazardJustEnded then
+      updateHazards(veh, false, ctx.ev)
+      applyBlinker(veh, finalBlinkerDir, ctx.ev, true)
+    else
+      applyBlinker(veh, finalBlinkerDir, ctx.ev)
+    end
+  end
+  decision.hazardOwned = S.hazard.owned or nil
 
   -- Route done at the last waypoint ----------------------------------------
   -- Autopilot finishes at the final named waypoint of the navigation route
@@ -1870,6 +2086,11 @@ function M.reset()
   S.wrongWayTimer = 0
   S.finalApproach = false
   S.laneChangeSignal = nil
+  S.hazard = { active = false, stoppedSince = nil, previousSpeed = nil,
+    owned = false, sent = nil, sentAt = -9 }
+  S.lightsSent = nil
+  S.lightsSentAt = -9
+  S.nightHighSent = false
   S.exactTarget = nil
   S.decision = nil
 end
@@ -1901,6 +2122,10 @@ M._laneChangeDir = laneChangeDir
 M._laneChangeManeuverDist = laneChangeManeuverDist
 M._laneChangeSignalDist = laneChangeSignalDist
 M._laneChangeTiming = laneChangeTiming
+M._actualLightsState = actualLightsState
+M._actualHazardOn = actualHazardOn
+M._autopilotLightsTarget = autopilotLightsTarget
+M._emergencyHazardStep = emergencyHazardStep
 M._routeLateral = routeLateral
 M._planOffRoadEscape = planOffRoadEscape
 M._scanOffRoadRays = scanOffRoadRays

@@ -1084,3 +1084,140 @@ describe('autopilotAssist off-road escape', function()
     expect(m.checkEngageAlignment(veh)).toEqual(1)
   end)
 end)
+
+describe('autopilotAssist lights and emergency hazards', function()
+  local function straightRoute()
+    local path = {}
+    for i = 0, 12 do path[#path + 1] = { pos = { x = i * 20, y = 0, z = 0 } } end
+    path[1].distToTarget = 240
+    return { routePlanner = { path = path } }
+  end
+
+  local function countCmds(cmds, needle)
+    local n = 0
+    for _, c in ipairs(cmds) do
+      if c:find(needle, 1, true) then n = n + 1 end
+    end
+    return n
+  end
+
+  it('reads actual light and hazard states from electrics values', function()
+    local m = load()
+    expect(m._actualLightsState({ lights_state = 0 })).toEqual(0)
+    expect(m._actualLightsState({ lights_state = 1 })).toEqual(1)
+    expect(m._actualLightsState({ lights_state = 2 })).toEqual(2)
+    expect(m._actualLightsState({ lowbeam = true })).toEqual(1)
+    expect(m._actualLightsState({ highbeam = 1 })).toEqual(2)
+    expect(m._actualLightsState({})).toEqual(nil)
+    expect(m._actualLightsState(nil)).toEqual(nil)
+    expect(m._actualHazardOn({ hazard_enabled = 1 })).toEqual(true)
+    expect(m._actualHazardOn({ hazard_enabled = 0 })).toEqual(false)
+    expect(m._actualHazardOn({ hazard = 1 })).toEqual(nil) -- pulsing value cannot prove warn state
+    expect(m._autopilotLightsTarget(0, false, false)).toEqual(1)
+    expect(m._autopilotLightsTarget(0, true, false)).toEqual(2)
+    expect(m._autopilotLightsTarget(1, true, true)).toEqual(nil) -- dimming module owns 1<->2
+    expect(m._autopilotLightsTarget(0, true, true)).toEqual(2) -- ...but Autopilot turns them on
+  end)
+
+  it('switches hazards on for strong braking from speed and off 2 s after stopping', function()
+    local m = load()
+    local h = { active = false }
+    expect(m._emergencyHazardStep(h, 25, 0.15, 0)).toEqual(false)
+    expect(m._emergencyHazardStep(h, 24, 0.15, 0.15)).toEqual(true) -- 6.7 m/s^2
+    expect(m._emergencyHazardStep(h, 0, 0.15, 0.3)).toEqual(true)
+    expect(m._emergencyHazardStep(h, 0, 0.15, 2.29)).toEqual(true)
+    expect(m._emergencyHazardStep(h, 0, 0.15, 2.45)).toEqual(false)
+    local gentle = { active = false }
+    m._emergencyHazardStep(gentle, 20, 0.15, 0)
+    expect(m._emergencyHazardStep(gentle, 19.85, 0.15, 0.15)).toEqual(false) -- 1 m/s^2
+    local slow = { active = false }
+    m._emergencyHazardStep(slow, 7.9, 0.15, 0)
+    expect(m._emergencyHazardStep(slow, 0, 0.15, 0.15)).toEqual(false) -- from too low a speed
+  end)
+
+  it('turns low beam on by day and high beam at night', function()
+    local gm = straightRoute()
+    local function run(extraCtx, ev)
+      local m = load({ groundMarkers = gm })
+      local cmds = {}
+      local veh = { queueLuaCommand = function(_, c) cmds[#cmds + 1] = c end, getID = function() return 1 end }
+      local props = {
+        center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+        dir_right = { x = 0, y = -1, z = 0 }, speed = 5,
+        half_x = 0.9, half_y = 2.2, half_z = 0.8,
+      }
+      local ctx = { veh = veh, props = props, ev = ev }
+      for k, v in pairs(extraCtx or {}) do ctx[k] = v end
+      local dec = m.update(0.15, ctx)
+      return dec, cmds
+    end
+    local dayDec, dayCmds = run({}, { lights_state = 0 })
+    expect(dayDec.lightsState).toEqual(1)
+    expect(countCmds(dayCmds, 'setLightsState(1)')).toEqual(1)
+    local nightDec, nightCmds = run({ night = true }, { lights_state = 0 })
+    expect(nightDec.night).toEqual(true)
+    expect(nightDec.lightsState).toEqual(2)
+    expect(countCmds(nightCmds, 'setLightsState(2)')).toEqual(1)
+  end)
+
+  it('requests high beam once to arm dimming, then leaves 1<->2 to the dimming module', function()
+    local m = load({ groundMarkers = straightRoute() })
+    local cmds = {}
+    local veh = { queueLuaCommand = function(_, c) cmds[#cmds + 1] = c end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 5,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local ctx = { veh = veh, props = props, night = true, autoHeadlightDimming = true,
+      ev = { lights_state = 1 } }
+    m.update(0.15, ctx)
+    expect(countCmds(cmds, 'setLightsState(2)')).toEqual(1) -- arming request
+    m.update(0.15, ctx) -- dimming switched back to low beam: do not fight it
+    expect(countCmds(cmds, 'setLightsState(2)')).toEqual(1)
+  end)
+
+  it('shows hazards during emergency braking and restores the turn signal afterwards', function()
+    local path = {
+      { pos = { x = 0, y = 0, z = 0 }, distToTarget = 80 },
+      { pos = { x = 20, y = 0, z = 0 } }, { pos = { x = 60, y = 0, z = 0 } },
+      { pos = { x = 60, y = 20, z = 0 } }, { pos = { x = 60, y = 40, z = 0 }, wp = 'dest' },
+    }
+    local m = load({ groundMarkers = { routePlanner = { path = path } } })
+    local cmds = {}
+    local veh = { queueLuaCommand = function(_, c) cmds[#cmds + 1] = c end, getID = function() return 1 end }
+    local props = {
+      center_pos = { x = 0, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 },
+      dir_right = { x = 0, y = -1, z = 0 }, speed = 25,
+      half_x = 0.9, half_y = 2.2, half_z = 0.8,
+    }
+    local realClock = os.clock
+    local fakeNow = 1000
+    os.clock = function() return fakeNow end
+    local hazardEv = { lights_state = 1, hazard_enabled = 1,
+      signal_left_input = true, signal_right_input = true }
+    m.update(0.15, { veh = veh, props = props, ev = { lights_state = 1 } })
+    fakeNow = 1000.15
+    props.speed = 24
+    local braking = m.update(0.15, { veh = veh, props = props, ev = { lights_state = 1 } })
+    fakeNow = 1000.3
+    props.speed = 0
+    m.update(0.15, { veh = veh, props = props, ev = hazardEv })
+    local mark = #cmds
+    fakeNow = 1002.45
+    local after = m.update(0.15, { veh = veh, props = props, ev = hazardEv })
+    os.clock = realClock
+    expect(braking.hazards).toEqual(true)
+    expect(braking.hazardOwned).toEqual(true)
+    expect(countCmds(cmds, 'set_warn_signal(true)')).toEqual(1)
+    expect(after.hazards).toEqual(nil)
+    expect(after.blinker).toEqual(-1) -- the left turn signal is back
+    local warnOffAt, leftAt = nil, nil
+    for i = mark + 1, #cmds do
+      if cmds[i]:find('set_warn_signal(false)', 1, true) and not warnOffAt then warnOffAt = i end
+      if cmds[i]:find('set_left_signal(true, true)', 1, true) and not leftAt then leftAt = i end
+    end
+    expect(warnOffAt ~= nil).toEqual(true)
+    expect(leftAt ~= nil and warnOffAt < leftAt).toEqual(true)
+  end)
+end)

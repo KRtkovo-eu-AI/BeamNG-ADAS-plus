@@ -1410,6 +1410,26 @@ autopilot_state.refresh = function(dt, veh)
     laneChangeCtx = nil
   end
 
+  -- Night state + Auto Headlight Dimming availability for the assist's
+  -- headlight logic: dimming is active when its part is installed and the
+  -- system is on (default-on unless the user explicitly toggled it off).
+  local autopilotNight = false
+  local autopilotDimming = false
+  if type(extra_utils.getPart) == 'function'
+    and extra_utils.getPart("auto_headlight_angelo234") then
+    if not M._auto_headlight_user_set then
+      auto_headlight_system_on = true
+    end
+    autopilotDimming = auto_headlight_system_on and true or false
+  end
+  local coreEnv = rawget(_G, 'core_environment')
+  if type(coreEnv) == 'table' and type(coreEnv.getLightState) == 'function' then
+    local okLight, lightState = pcall(coreEnv.getLightState)
+    if okLight and type(lightState) == 'table' then
+      autopilotNight = lightState.isNight == true or lightState.phase == 'night'
+    end
+  end
+
   local decision = nil
   if M._autopilotAssist and M._autopilotAssist.update then
     local ok, res = pcall(M._autopilotAssist.update, dt, {
@@ -1419,6 +1439,8 @@ autopilot_state.refresh = function(dt, veh)
       userMaxSpeed = autopilot_state.maxSpeed,
       laneChange = laneChangeCtx,
       ev = electrics_values_angelo234,
+      night = autopilotNight,
+      autoHeadlightDimming = autopilotDimming,
       -- Vehicle scanning is only a fallback when sensor data has no stopped
       -- lead match, and the assist only considers it during a stop signal.
       scanVehicles = true,
