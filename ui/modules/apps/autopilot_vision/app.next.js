@@ -293,7 +293,8 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
             depth: depth / samples.length, id: item.id,
             d1: item.d1, d2: item.d2, drive: item.drive,
             n1: item.n1, n2: item.n2, lanes: item.lanes,
-            inFirst: item.inFirst, oneWay: item.oneWay});
+            inFirst: item.inFirst, oneWay: item.oneWay,
+            originA: item.aOrig, originB: item.bOrig});
         }
         // Draw the map far-to-near. The spatial index deliberately returns a
         // stable graph order, not a visibility order; without this, a side
@@ -510,6 +511,337 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
           travelled += len;
         }
         ctx.lineCap = 'butt';
+      }
+      // Per-segment lane markings from the BeamNG lane string ('++--' etc.),
+      // oriented to the drawn a -> b curve. Edge lines are solid white, same
+      // direction lanes are separated by a dashed white line, and opposing
+      // directions by a double yellow line. BeamNG has no per-lane turn
+      // restrictions, so arrows at a junction are inferred from the outgoing
+      // edges (like the editor aiViz arrows) and painted in each incoming lane.
+      var MARK_WHITE = 'rgba(236,238,240,0.94)';
+      var MARK_YELLOW = 'rgba(232,184,74,0.96)';
+      var MARK_ARROW = 'rgba(246,248,250,0.97)';
+      function orientedLaneString(s) {
+        if (!s || typeof s.lanes !== 'string' || !s.lanes.length) return null;
+        var lanes = s.lanes;
+        if (s.inFirst === false) {
+          var flipped = '';
+          for (var i = lanes.length - 1; i >= 0; i--) {
+            var c = lanes.charAt(i);
+            flipped += c === '+' ? '-' : (c === '-' ? '+' : c);
+          }
+          lanes = flipped;
+        }
+        return lanes;
+      }
+      function halfRoad(frame) {
+        return Math.max(1.55, (frame.r || 3.5) - 0.22);
+      }
+      function boundaryOffsetAt(frame, boundary, count) {
+        return (boundary / count - 0.5) * 2 * halfRoad(frame);
+      }
+      function laneOffsetAt(frame, index, count) {
+        return ((index + 0.5) / count - 0.5) * 2 * halfRoad(frame);
+      }
+      function sampleFrames(samples) {
+        var frames = [];
+        for (var i = 0; i < samples.length; i++) {
+          var c = samples[i];
+          var prev = samples[Math.max(0, i - 1)];
+          var next = samples[Math.min(samples.length - 1, i + 1)];
+          var tx = next.x - prev.x, ty = next.y - prev.y;
+          var tl = Math.sqrt(tx * tx + ty * ty) || 1;
+          frames.push({x: c.x, y: c.y, z: c.z || 0, r: c.r || 3.5,
+            tx: tx / tl, ty: ty / tl, nx: ty / tl, ny: -tx / tl});
+        }
+        return frames;
+      }
+      function sampleCumulative(frames) {
+        var cum = [0];
+        for (var i = 1; i < frames.length; i++) {
+          var dx = frames[i].x - frames[i - 1].x, dy = frames[i].y - frames[i - 1].y;
+          cum.push(cum[i - 1] + Math.sqrt(dx * dx + dy * dy));
+        }
+        return cum;
+      }
+      function blendDir(ax, ay, bx, by, t) {
+        var x = ax + (bx - ax) * t, y = ay + (by - ay) * t;
+        var len = Math.sqrt(x * x + y * y) || 1;
+        return {x: x / len, y: y / len};
+      }
+      function sampleFrameAtArc(frames, cum, arc) {
+        if (!frames.length) return null;
+        arc = clamp(arc, 0, cum[cum.length - 1] || 0);
+        var seg = frames.length - 1;
+        for (var i = 1; i < frames.length; i++) {
+          if (arc <= cum[i] || i === frames.length - 1) { seg = i; break; }
+        }
+        if (seg === 0) return frames[0];
+        var a = frames[seg - 1], b = frames[seg];
+        var segLen = cum[seg] - cum[seg - 1];
+        var t = segLen > 1e-6 ? clamp((arc - cum[seg - 1]) / segLen, 0, 1) : 0;
+        var tangent = blendDir(a.tx, a.ty, b.tx, b.ty, t);
+        var normal = blendDir(a.nx, a.ny, b.nx, b.ny, t);
+        if (tangent.x * normal.y - tangent.y * normal.x > 0) {
+          normal = {x: tangent.y, y: -tangent.x};
+        }
+        return {x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t,
+          z: a.z + (b.z - a.z) * t, r: a.r + (b.r - a.r) * t,
+          tx: tangent.x, ty: tangent.y, nx: normal.x, ny: normal.y};
+      }
+      function closestArc(frames, cum, target) {
+        if (!target || !frames || frames.length < 2) return null;
+        var bestArc = null, bestD = 9;
+        for (var i = 1; i < frames.length; i++) {
+          var a = frames[i - 1], b = frames[i];
+          var vx = b.x - a.x, vy = b.y - a.y;
+          var lenSq = vx * vx + vy * vy;
+          var t = lenSq > 1e-8 ? clamp(((target.x - a.x) * vx + (target.y - a.y) * vy) / lenSq, 0, 1) : 0;
+          var dx = target.x - (a.x + vx * t), dy = target.y - (a.y + vy * t);
+          var dist = dx * dx + dy * dy;
+          if (dist < bestD) {
+            bestD = dist;
+            bestArc = cum[i - 1] + (cum[i] - cum[i - 1]) * t;
+          }
+        }
+        return bestArc;
+      }
+      function inMarkingGap(arc, gaps) {
+        for (var i = 0; i < gaps.length; i++) {
+          if (Math.abs(arc - gaps[i].arc) < gaps[i].radius) return true;
+        }
+        return false;
+      }
+      function paintCurve(frames, cum, offsetAt, color, dashed, gaps) {
+        var total = cum[cum.length - 1] || 0;
+        if (total < 1.5) return;
+        var step = 1.35, dashOn = 3.15, period = 6.5;
+        var run = [], runWidth = 0;
+        function flush() {
+          if (run.length >= 2) {
+            ctx.strokeStyle = color;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.lineWidth = runWidth;
+            ctx.beginPath();
+            ctx.moveTo(run[0].x, run[0].y);
+            for (var i = 1; i < run.length; i++) ctx.lineTo(run[i].x, run[i].y);
+            ctx.stroke();
+          }
+          run = [];
+          runWidth = 0;
+        }
+        for (var arc = 0; arc <= total + 0.001; arc += step) {
+          var along = Math.min(arc, total);
+          var onDash = !dashed || ((along % period) <= dashOn);
+          if (!onDash || inMarkingGap(along, gaps)) { flush(); continue; }
+          var fr = sampleFrameAtArc(frames, cum, along);
+          if (!fr || fr.y < -8 || fr.y > 150) { flush(); continue; }
+          var off = offsetAt(fr);
+          var p = point(fr.x + fr.nx * off, fr.y + fr.ny * off, fr.z + 0.045);
+          if (!p) { flush(); continue; }
+          var width = clamp(p.s * 0.17, 1.2, 5.4);
+          if (run.length && Math.abs(runWidth - width) > 1.5) flush();
+          runWidth = run.length ? runWidth * 0.6 + width * 0.4 : width;
+          run.push(p);
+        }
+        flush();
+        ctx.lineCap = 'butt';
+        ctx.lineJoin = 'miter';
+      }
+      function drawPaintArrow(cx, cy, z, dirx, diry, kind) {
+        var len = Math.sqrt(dirx * dirx + diry * diry);
+        if (len < 1e-6) return;
+        dirx /= len; diry /= len;
+        var lx = -diry, ly = dirx;
+        var shape = kind === 'left'
+          ? [[-1.2, 0], [0.15, 0], [0.5, 0.5], [0.72, 1.25]]
+          : kind === 'right'
+            ? [[-1.2, 0], [0.15, 0], [0.5, -0.5], [0.72, -1.25]]
+            : [[-1.3, 0], [1.2, 0]];
+        var projected = [];
+        for (var i = 0; i < shape.length; i++) {
+          var p = point(cx + dirx * shape[i][0] + lx * shape[i][1],
+            cy + diry * shape[i][0] + ly * shape[i][1], z + 0.07);
+          if (!p) return;
+          projected.push(p);
+        }
+        var head = projected[projected.length - 1];
+        var prev = projected[projected.length - 2];
+        var hx = head.x - prev.x, hy = head.y - prev.y;
+        var hl = Math.sqrt(hx * hx + hy * hy) || 1;
+        hx /= hl; hy /= hl;
+        var px = -hy, py = hx;
+        var headLen = clamp(head.s * 1.25, 5.5, 18);
+        var headW = headLen * 0.62;
+        ctx.strokeStyle = MARK_ARROW;
+        ctx.fillStyle = MARK_ARROW;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = clamp(head.s * 0.24, 1.7, 7);
+        ctx.beginPath();
+        ctx.moveTo(projected[0].x, projected[0].y);
+        for (var j = 1; j < projected.length - 1; j++) ctx.lineTo(projected[j].x, projected[j].y);
+        ctx.lineTo(head.x - hx * headLen * 0.45, head.y - hy * headLen * 0.45);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(head.x, head.y);
+        ctx.lineTo(head.x - hx * headLen + px * headW, head.y - hy * headLen + py * headW);
+        ctx.lineTo(head.x - hx * headLen - px * headW, head.y - hy * headLen - py * headW);
+        ctx.closePath();
+        ctx.fill();
+        ctx.lineCap = 'butt';
+        ctx.lineJoin = 'miter';
+      }
+      function movementsForLane(pos, count, hasLeft, hasStraight, hasRight) {
+        if (count <= 1) {
+          var kinds = [];
+          if (hasLeft) kinds.push('left');
+          if (hasStraight || (!hasLeft && !hasRight)) kinds.push('straight');
+          if (hasRight) kinds.push('right');
+          if (kinds.length > 2) return ['straight'];
+          return kinds.length ? kinds : ['straight'];
+        }
+        if (hasLeft && pos === 0) return ['left'];
+        if (hasRight && pos === count - 1) return ['right'];
+        if (hasStraight) return ['straight'];
+        if (hasLeft && !hasRight) return ['left'];
+        if (hasRight && !hasLeft) return ['right'];
+        if (hasLeft && pos < count * 0.5) return ['left'];
+        if (hasRight) return ['right'];
+        return ['straight'];
+      }
+      function markingGaps(item) {
+        var gaps = [];
+        function add(arc, origin, degree) {
+          if (arc == null || (degree || 0) < 3) return;
+          gaps.push({arc: arc, radius: clamp(((origin && origin.r) || 3.5) * 0.85, 2.8, 8)});
+        }
+        add(item.arc1, item.s.originA, item.s.d1);
+        add(item.arc2, item.s.originB, item.s.d2);
+        return gaps;
+      }
+      function drawIntersectionArrows(item, nodeOuts) {
+        var ends = [
+          {node: item.s.n1, deg: item.s.d1, arc: item.arc1, atA: true},
+          {node: item.s.n2, deg: item.s.d2, arc: item.arc2, atA: false}
+        ];
+        for (var e = 0; e < ends.length; e++) {
+          var end = ends[e];
+          if (end.node == null || (end.deg || 0) < 3 || end.arc == null) continue;
+          var info = nodeOuts[String(end.node)];
+          if (!info || !info.length) continue;
+          var room = end.atA ? item.total - end.arc : end.arc;
+          var back = Math.min(11, room - 1.2);
+          if (back < 3.2) continue;
+          var approach = sampleFrameAtArc(item.frames, item.cum, end.atA ? end.arc + back : end.arc - back);
+          var arrive = sampleFrameAtArc(item.frames, item.cum, end.arc);
+          if (!approach || !arrive || approach.y < 1.5 || approach.y > 120) continue;
+          var inx = end.atA ? -arrive.tx : arrive.tx;
+          var iny = end.atA ? -arrive.ty : arrive.ty;
+          var dirx = end.atA ? -approach.tx : approach.tx;
+          var diry = end.atA ? -approach.ty : approach.ty;
+          var incoming = [];
+          for (var li = 0; li < item.lanes.length; li++) {
+            var ch = item.lanes.charAt(li);
+            if (end.atA ? ch !== '-' : ch !== '+') continue;
+            var off = laneOffsetAt(approach, li, item.lanes.length);
+            incoming.push({
+              offset: off,
+              left: off * (approach.nx * (-diry) + approach.ny * dirx)
+            });
+          }
+          if (!incoming.length) continue;
+          incoming.sort(function(a, b) { return b.left - a.left; });
+          var hasStraight = false, hasLeft = false, hasRight = false;
+          for (var oi = 0; oi < info.length; oi++) {
+            var out = info[oi];
+            if (out.seg === item.s) continue;
+            var ol = Math.sqrt(out.x * out.x + out.y * out.y);
+            if (ol < 1e-6) continue;
+            var ax = out.x / ol, ay = out.y / ol;
+            var dot = inx * ax + iny * ay;
+            var cross = inx * ay - iny * ax;
+            if (dot > 0.8) hasStraight = true;
+            else if (cross >= 0) hasLeft = true;
+            else hasRight = true;
+          }
+          if (!hasStraight && !hasLeft && !hasRight) continue;
+          var lx = -diry, ly = dirx;
+          for (var pos = 0; pos < incoming.length; pos++) {
+            var kinds = movementsForLane(pos, incoming.length, hasLeft, hasStraight, hasRight);
+            var lane = incoming[pos];
+            for (var ki = 0; ki < kinds.length; ki++) {
+              var shift = (ki - (kinds.length - 1) / 2) * 1.05;
+              drawPaintArrow(
+                approach.x + approach.nx * lane.offset + lx * shift,
+                approach.y + approach.ny * lane.offset + ly * shift,
+                approach.z, dirx, diry, kinds[ki]);
+            }
+          }
+        }
+      }
+      function drawLaneMarkings(prepared) {
+        if (!prepared || !prepared.length) return;
+        var items = [];
+        for (var si = 0; si < prepared.length; si++) {
+          var s = prepared[si];
+          var lanes = orientedLaneString(s);
+          var samples = s.samples && s.samples.length >= 2 ? s.samples : [s.a, s.b];
+          if (!lanes || samples.length < 2 || (s.drive != null && s.drive <= 0.05)) continue;
+          var frames = sampleFrames(samples);
+          var cum = sampleCumulative(frames);
+          var total = cum[cum.length - 1] || 0;
+          if (total < 3) continue;
+          items.push({s: s, lanes: lanes, frames: frames, cum: cum, total: total,
+            arc1: closestArc(frames, cum, s.originA),
+            arc2: closestArc(frames, cum, s.originB)});
+        }
+        var nodeOuts = {};
+        function outsFor(key) {
+          if (!nodeOuts[key]) nodeOuts[key] = [];
+          return nodeOuts[key];
+        }
+        for (var i = 0; i < items.length; i++) {
+          var item = items[i];
+          if (item.lanes.indexOf('+') >= 0 && item.arc1 != null && item.s.n1 != null) {
+            var leaveA = sampleFrameAtArc(item.frames, item.cum, item.arc1);
+            if (leaveA) outsFor(String(item.s.n1)).push({seg: item.s, x: leaveA.tx, y: leaveA.ty});
+          }
+          if (item.lanes.indexOf('-') >= 0 && item.arc2 != null && item.s.n2 != null) {
+            var leaveB = sampleFrameAtArc(item.frames, item.cum, item.arc2);
+            if (leaveB) outsFor(String(item.s.n2)).push({seg: item.s, x: -leaveB.tx, y: -leaveB.ty});
+          }
+        }
+        for (var k = 0; k < items.length; k++) {
+          var drawn = items[k];
+          var count = drawn.lanes.length;
+          var gaps = markingGaps(drawn);
+          paintCurve(drawn.frames, drawn.cum, function(fr) {
+            return boundaryOffsetAt(fr, 0, count);
+          }, MARK_WHITE, false, gaps);
+          paintCurve(drawn.frames, drawn.cum, function(fr) {
+            return boundaryOffsetAt(fr, count, count);
+          }, MARK_WHITE, false, gaps);
+          for (var j = 1; j < count; j++) {
+            var boundary = j;
+            var c1 = drawn.lanes.charAt(boundary - 1), c2 = drawn.lanes.charAt(boundary);
+            if ((c1 !== '+' && c1 !== '-') || (c2 !== '+' && c2 !== '-')) continue;
+            if (c1 === c2) {
+              paintCurve(drawn.frames, drawn.cum, function(fr) {
+                return boundaryOffsetAt(fr, boundary, count);
+              }, MARK_WHITE, true, gaps);
+            } else {
+              paintCurve(drawn.frames, drawn.cum, function(fr) {
+                return boundaryOffsetAt(fr, boundary, count) - 0.16;
+              }, MARK_YELLOW, false, gaps);
+              paintCurve(drawn.frames, drawn.cum, function(fr) {
+                return boundaryOffsetAt(fr, boundary, count) + 0.16;
+              }, MARK_YELLOW, false, gaps);
+            }
+          }
+          drawIntersectionArrows(drawn, nodeOuts);
+        }
       }
       function drawLaneGuides(path, zones) {
         // This path is the actual Lane Centering world path, already offset
@@ -970,6 +1302,7 @@ angular.module('beamng.apps').directive('autopilotVisionApp', [function () {
         farHaze.addColorStop(0.50, 'rgba(12,13,14,0.18)');
         farHaze.addColorStop(1, 'rgba(12,13,14,0)');
         ctx.fillStyle = farHaze; ctx.fillRect(0, 0, W, 125);
+        drawLaneMarkings(prepared);
 
         var laneModel = pathLocal(state.vision_lane_world, pose);
         var lane = laneModel;

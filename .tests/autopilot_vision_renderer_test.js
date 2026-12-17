@@ -655,4 +655,73 @@ for (const file of rendererFiles) {
     `${file} smooths the blue route band like the lane-centering centreline`);
 }
 
+function paintXs(calls, style) {
+  const xs = [];
+  for (const call of calls.strokes) {
+    if (call.style !== style) continue;
+    for (const point of call.path) xs.push(point.x);
+  }
+  return xs;
+}
+function mean(values) {
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+for (const file of rendererFiles) {
+  const MARK_WHITE = 'rgba(236,238,240,0.94)';
+  const MARK_YELLOW = 'rgba(232,184,74,0.96)';
+  const MARK_ARROW = 'rgba(246,248,250,0.97)';
+  const twoWay = renderFixture(file, {vision_pose: pose}, {roads: [
+    {id: 'a|b', n1: 'a', n2: 'b', x1: 0, y1: 8, z1: 0, x2: 0, y2: 48, z2: 0,
+      r1: 3.6, r2: 3.6, d1: 1, d2: 1, drivability: 1, lanes: '-+', inFirst: true}
+  ]});
+  const yellow = paintXs(twoWay, MARK_YELLOW);
+  const white = paintXs(twoWay, MARK_WHITE);
+  assert.ok(yellow.length > 8, `${file} paints the opposing-lane divider`);
+  assert.ok(Math.abs(mean(yellow) - 400) < 12,
+    `${file} keeps the centre divider on the road centre`);
+  assert.ok(white.some(x => x < 360) && white.some(x => x > 440),
+    `${file} paints white edge lines on both sides of the lane`);
+  assert.equal(twoWay.fills.includes(MARK_ARROW), false,
+    `${file} does not invent junction arrows on a road with no junction`);
+
+  function yellowCentre(inFirst) {
+    const calls = renderFixture(file, {vision_pose: pose}, {roads: [
+      {id: 'a|b', n1: 'a', n2: 'b', x1: 0, y1: 8, z1: 0, x2: 0, y2: 48, z2: 0,
+        r1: 5.2, r2: 5.2, d1: 1, d2: 1, drivability: 1, lanes: '-++', inFirst}
+    ]});
+    const xs = paintXs(calls, MARK_YELLOW);
+    assert.ok(xs.length > 8, `${file} paints the divider for inFirst=${inFirst}`);
+    return mean(xs);
+  }
+  assert.ok(yellowCentre(true) < 392,
+    `${file} puts oncoming traffic on the left of a right-hand lane string`);
+  assert.ok(yellowCentre(false) > 408,
+    `${file} flips the lane string when the segment is drawn against inNode`);
+
+  const bare = renderFixture(file, {vision_pose: pose}, {roads: [
+    {id: 'a|b', n1: 'a', n2: 'b', x1: 0, y1: 8, z1: 0, x2: 0, y2: 40, z2: 0,
+      r1: 3.5, r2: 3.5, d1: 2, d2: 2, drivability: 1}
+  ]});
+  assert.equal(paintXs(bare, MARK_YELLOW).length, 0,
+    `${file} does not invent lane paint when the link has no lane string`);
+
+  const junction = renderFixture(file, {vision_pose: pose}, {roads: [
+    {id: 'a|b', n1: 'a', n2: 'b', x1: 0, y1: -80, z1: 0, x2: 0, y2: 30, z2: 0,
+      r1: 4, r2: 4, d1: 1, d2: 3, drivability: 1, lanes: '-+', inFirst: true},
+    {id: 'b|l', n1: 'b', n2: 'l', x1: 0, y1: 30, z1: 0, x2: -28, y2: 30, z2: 0,
+      r1: 4, r2: 4, d1: 3, d2: 1, drivability: 1, lanes: '+', inFirst: true},
+    {id: 'b|r', n1: 'b', n2: 'r', x1: 0, y1: 30, z1: 0, x2: 28, y2: 30, z2: 0,
+      r1: 4, r2: 4, d1: 3, d2: 1, drivability: 1, lanes: '+', inFirst: true}
+  ]});
+  const arrowHeads = junction.fillPaths.filter(fill => fill.style === MARK_ARROW && fill.path.length >= 3);
+  assert.ok(arrowHeads.length >= 2,
+    `${file} paints a left and a right arrow in the lane approaching the junction`);
+  const arrowPoints = arrowHeads.flatMap(fill => fill.path);
+  assert.ok(mean(arrowPoints.map(point => point.x)) > 420,
+    `${file} places junction arrows in the forward lane, not on the centre line`);
+  const arrowY = mean(arrowPoints.map(point => point.y));
+  assert.ok(arrowY > 180 && arrowY < 340,
+    `${file} places junction arrows on the approach, not at the clipped edge of the link`);
+}
+
 console.log('Autopilot Vision 3D traffic, ego-layer, elevation-filter, and legacy fixture checks passed');

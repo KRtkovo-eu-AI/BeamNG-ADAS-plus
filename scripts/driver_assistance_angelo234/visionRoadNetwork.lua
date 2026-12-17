@@ -38,7 +38,24 @@ local function degree(node)
   return n
 end
 
-function M.build(nodes)
+-- BeamNG lane string for an edge without stored lanes, mirroring
+-- ai.getEdgeLaneConfig. One-way edges are all '+'. Two-way edges split
+-- evenly. The string is in inNode -> outNode order: right-hand traffic
+-- (rightHandDrive false, BeamNG's default) is '-' lanes then '+' lanes.
+-- When inNode is missing the string is already in this segment's a -> b
+-- order and inFirst stays true.
+local function synthesizeLanes(oneWay, r1, r2, rightHandDrive)
+  local total = math.max(1, math.floor(math.min(r1, r2) * 2 / 3.61 + 0.5))
+  if oneWay then return string.rep('+', total) end
+  local perDirection = math.max(1, math.floor(total * 0.5))
+  if rightHandDrive then
+    return string.rep('+', perDirection) .. string.rep('-', perDirection)
+  end
+  return string.rep('-', perDirection) .. string.rep('+', perDirection)
+end
+M._synthesizeLanes = synthesizeLanes
+
+function M.build(nodes, rightHandDrive)
   local result = {source = nodes, segments = {}, cells = {}, longLinks = {}}
   if not nodes then return result end
   local seen = {}
@@ -55,6 +72,19 @@ function M.build(nodes)
           if not seen[key] then
             seen[key] = true
             local p1, p2 = node.pos, other.pos
+            local r1, r2 = radius(node.radius), radius(other.radius)
+            local oneWay = link and link.oneWay or false
+            -- Lane string in canonical inNode -> outNode order plus whether
+            -- this segment's a endpoint is that inNode (inFirst), so the UI
+            -- can orient lanes to its drawn a -> b direction. Missing lane
+            -- data is synthesized exactly like BeamNG does.
+            local lanes = link and type(link.lanes) == 'string' and link.lanes ~= '' and link.lanes or nil
+            if not lanes then
+              lanes = synthesizeLanes(oneWay, r1, r2, rightHandDrive)
+            end
+            -- inFirst: endpoint a is the inNode, so the inNode -> outNode
+            -- string already matches the drawn a -> b direction.
+            local inFirst = not (link and link.inNode ~= nil) or tostring(link.inNode) == a
             local segment = {
               id = key,
               -- Endpoint node ids let the UI chain links into continuous
@@ -62,10 +92,11 @@ function M.build(nodes)
               n1 = a, n2 = b,
               x1 = p1.x, y1 = p1.y, z1 = p1.z or 0,
               x2 = p2.x, y2 = p2.y, z2 = p2.z or 0,
-              r1 = radius(node.radius), r2 = radius(other.radius),
+              r1 = r1, r2 = r2,
               d1 = degreeByNode[nid] or 0, d2 = degreeByNode[lid] or 0,
               drivability = link and tonumber(link.drivability) or 1,
-              oneWay = link and link.oneWay or false,
+              oneWay = oneWay,
+              lanes = lanes, inFirst = inFirst,
             }
             result.segments[#result.segments + 1] = segment
             local extent = math.max(segment.r1, segment.r2)

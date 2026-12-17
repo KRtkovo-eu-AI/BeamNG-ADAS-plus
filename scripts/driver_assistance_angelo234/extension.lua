@@ -2136,7 +2136,9 @@ M.getADASStatus = function()
     if not graph or (#graph.segments == 0 and now - (autopilot_state.visionRoadBuiltAt or 0) > 2) then
       local okMap, nodes = pcall(function() return map.getMap().nodes end)
       if okMap and nodes then
-        local okGraph, built = pcall(M._visionRoadNetwork.build, nodes)
+        local roadRules = extra_utils.getRoadRules and extra_utils.getRoadRules() or nil
+        local okGraph, built = pcall(M._visionRoadNetwork.build, nodes,
+          roadRules and roadRules.rightHandDrive)
         if okGraph then
           autopilot_state.visionRoadGraph = built
           autopilot_state.visionRoadSelection = nil
